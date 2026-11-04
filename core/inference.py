@@ -5,6 +5,7 @@ compression, thinking block handling, VRAM pressure management.
 """
 
 import gc
+import json
 import logging
 import re
 
@@ -288,10 +289,32 @@ def _count_tokens(messages, tokenizer=None):
     image_tokens = _count_image_parts(messages) * TOKENS_PER_IMAGE
     tok = tokenizer or _tokenizer
     if tok is not None:
-        text = "\n".join(_flatten_for_count(m.get("content")) for m in messages)
+        text = "\n".join(_message_text_for_count(m) for m in messages)
         return len(tok.encode(text, add_special_tokens=False)) + image_tokens
-    return sum(len(_flatten_for_count(m.get("content")))
+    return sum(len(_message_text_for_count(m))
                for m in messages) // 4 + image_tokens
+
+
+def _message_text_for_count(msg):
+    """Everything in one message that the model is sent as text.
+
+    Native tool calls put the arguments (whole run_python scripts, whole
+    files being written) in tool_calls, not content. Counting content alone
+    under-counted a long native agent run by 30%+, so the compaction trigger
+    never fired and the prompt overflowed the window (2026-11-04).
+    """
+    text = _flatten_for_count(msg.get("content"))
+    calls = msg.get("tool_calls")
+    if not calls:
+        return text
+    parts = [text] if text else []
+    for c in calls:
+        fn = (c or {}).get("function") or {}
+        args = fn.get("arguments")
+        if not isinstance(args, str):
+            args = json.dumps(args) if args is not None else ""
+        parts.append(f"{fn.get('name', '')} {args}")
+    return "\n".join(parts)
 
 
 def build_active_messages(history, context_window, max_history_tokens=None,
@@ -438,7 +461,7 @@ def context_input_budget(engine_ctx, max_tokens, floor_frac=0.25):
 
 
 def ensure_context_fit(messages, engine_ctx, max_tokens, context_window=15,
-                       count_fn=None):
+                       count_fn=None, scale=1.0):
     """Pre-flight context assessment: guarantee messages + generation fit.
 
     Runs BEFORE a generation round so an oversized tool result or pasted
@@ -456,6 +479,8 @@ def ensure_context_fit(messages, engine_ctx, max_tokens, context_window=15,
         count_fn: optional exact counter, e.g. engine.count_tokens
             (llama-server /tokenize).  One call per invocation, only
             when the heuristic already passed — cheap.
+        scale: observed real-tokens / heuristic ratio (>= 1.0). The input
+            is trimmed until heuristic * scale fits the budget.
 
     Returns:
         (messages, info) where info = {"budget", "est", "compacted",
@@ -487,8 +512,7 @@ def ensure_context_fit(messages, engine_ctx, max_tokens, context_window=15,
     # estimate can still overflow the real tokenizer. One tokenize call;
     # on overshoot, shrink the heuristic budget by the observed ratio.
     if count_fn is not None:
-        text = "\n".join(m.get("content", "") for m in messages
-                         if isinstance(m.get("content"), str))
+        text = "\n".join(_message_text_for_count(m) for m in messages)
         try:
             exact = count_fn(text)
         except Exception:
@@ -500,6 +524,17 @@ def ensure_context_fit(messages, engine_ctx, max_tokens, context_window=15,
             messages = trim_messages_to_context(messages, adj)
             info["trimmed"] = True
             est = _count_tokens(messages)
+
+    # A server without /tokenize (Strata) leaves count_fn on the same
+    # chars/4 guess, so the caller hands in the real/heuristic ratio it
+    # learned from an overflow instead.
+    if scale > 1.0 and est * scale > budget:
+        adj = max(int(budget / scale), 256)
+        _log.info("Pre-flight scaled count %d (x%.2f) > budget %d — "
+                  "re-trimming to %d", int(est * scale), scale, budget, adj)
+        messages = trim_messages_to_context(messages, adj)
+        info["trimmed"] = True
+        est = _count_tokens(messages)
 
     info["est"] = est
     return messages, info

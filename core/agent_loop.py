@@ -275,6 +275,21 @@ def history_has_assistant(history: list) -> bool:
     return any(m.get("role") == "assistant" for m in history)
 
 
+# Strata: "request exceeds the context window: prompt (131239 tokens) ...";
+# llama-server: "exceed_context_size_error", ..., "n_prompt_tokens": 131239.
+_STRATA_OVERFLOW_RE = re.compile(r"exceeds the context window: prompt \((\d+) tokens\)")
+_LLAMA_PROMPT_TOKENS_RE = re.compile(r"\"n_prompt_tokens\":\s*(\d+)")
+
+
+def _overflow_prompt_tokens(error: str) -> int:
+    """Prompt size from an engine's context-overflow refusal, else 0."""
+    error = error or ""
+    m = _STRATA_OVERFLOW_RE.search(error)
+    if m is None and "exceed_context_size_error" in error:
+        m = _LLAMA_PROMPT_TOKENS_RE.search(error)
+    return int(m.group(1)) if m else 0
+
+
 class AgentRunner:
     """Drives the autonomous loop. Synchronous — run it in whatever thread the
     host provides (a QThread for the GUI, the main thread for the CLI).
@@ -293,6 +308,14 @@ class AgentRunner:
         same one across revivals of a run so they survive follow-ups; default
         is a fresh, empty one per runner.
     """
+
+    # Prompt size the engine reported when it refused a request for
+    # overflowing the window (0 = the last failure was something else).
+    _overflow_tokens = 0
+    # Real-tokens / heuristic ratio, learned from such a refusal. Strata has
+    # no /tokenize, so this is the only measurement of how far the chars/4
+    # estimate runs under on this run's content.
+    _tok_scale = 1.0
 
     def __init__(self, engine, *, build_system_prompt: Callable[[], str],
                  emit: Optional[Callable[[AgentEvent], None]] = None,
@@ -436,6 +459,15 @@ class AgentRunner:
             self._set_system_prompt(history)
             active = self._active_messages(history)
             resp = self._generate(active)
+            if (not resp and self._overflow_tokens
+                    and not self.control.stop_requested):
+                # The window overflowed although the estimate said it fit:
+                # learn by how much, fold the history down and retry the
+                # round once instead of ending the run (a revived run would
+                # otherwise fail the same way on every follow-up).
+                active = self._recover_overflow(history, active)
+                if active is not None:
+                    resp = self._generate(active)
             if self.control.stop_requested:
                 # Mid-generation stop: keep whatever partial text streamed
                 # (the prose branch below would misread it as a completed
@@ -937,7 +969,8 @@ class AgentRunner:
             # verified against the engine's real tokenizer.
             active, info = ensure_context_fit(
                 active, ctx, self.config.max_tokens, cw,
-                count_fn=getattr(self.engine, "count_tokens", None))
+                count_fn=getattr(self.engine, "count_tokens", None),
+                scale=self._tok_scale)
             if info["trimmed"]:
                 self.emit(AgentEvent(
                     "compacted", round=self._round,
@@ -961,7 +994,7 @@ class AgentRunner:
         frac = self.config.compact_threshold
         if not (0.0 < frac <= 1.0):
             frac = 0.85
-        return int(budget * frac)
+        return int(budget * frac / self._tok_scale)
 
     def _compact_if_needed(self, history, engine_ctx, context_window,
                            threshold=None):
@@ -981,7 +1014,8 @@ class AgentRunner:
         else:
             from core.inference import context_input_budget
             trigger = int(context_input_budget(
-                engine_ctx, self.config.max_tokens) * threshold)
+                engine_ctx, self.config.max_tokens) * threshold
+                / self._tok_scale)
         if token_count <= trigger:
             return history, False
         # auto_compact_if_needed() has its OWN trigger — a fraction of raw
@@ -1029,7 +1063,9 @@ class AgentRunner:
         pinned = convo[0] if convo and convo[0].get("role") == "user" else None
         compressible = convo[1:] if pinned else convo
 
-        budget = context_input_budget(engine_ctx, self.config.max_tokens)
+        # In heuristic tokens: a learned under-count shrinks every share.
+        budget = int(context_input_budget(engine_ctx, self.config.max_tokens)
+                     / self._tok_scale)
         # Recent tail kept verbatim: newest messages up to ~35% of budget.
         keep_budget = int(budget * 0.35)
         recent, acc = [], 0
@@ -1194,9 +1230,37 @@ class AgentRunner:
             kwargs["reasoning_effort"] = self.config.reasoning_effort
         return kwargs
 
+    def _recover_overflow(self, history, active):
+        """After the engine refused `active` for overflowing the window:
+        raise the token scale to what it measured, force a compaction and
+        return a rebuilt prompt, or None when nothing could be folded."""
+        from core.inference import _count_tokens
+        real, self._overflow_tokens = self._overflow_tokens, 0
+        est = max(_count_tokens(active), 1)
+        # Measured on the whole prompt (tool schema and template included),
+        # plus 5% so the retry is not cut to the exact edge again.
+        self._tok_scale = min(max(self._tok_scale, real / est * 1.05), 3.0)
+        ctx = self._engine_ctx()
+        _log.warning("Context overflow: engine counted %d tok, estimate %d "
+                     "(x%.2f) — compacting and retrying the round",
+                     real, est, self._tok_scale)
+        self.emit(AgentEvent(
+            "compacted", round=self._round,
+            reason=f"context overflow ({real} tok > ctx {ctx}): "
+                   f"compacting and retrying"))
+        if ctx <= 0:
+            return None
+        new_hist, did = self._compact_if_needed(
+            history, ctx, self.config.context_window, threshold=0.0)
+        if did:
+            history[:] = self._pin_notes(new_hist)
+        # Even without a fold, the scaled pre-flight trims to fit.
+        return self._active_messages(history)
+
     def _generate(self, active) -> str:
         from core.inference import ThinkFilter
         self._gen_error = ""
+        self._overflow_tokens = 0
         parts: List[str] = []
         think: List[str] = []
         think_t = [0.0, 0.0]     # first / last thinking token (monotonic)
@@ -1266,6 +1330,7 @@ class AgentRunner:
         except Exception as e:
             _log.exception("agent_loop generation failed")
             self._gen_error = type(e).__name__
+            self._overflow_tokens = _overflow_prompt_tokens(str(e))
             self.emit(AgentEvent("error", reason=str(e), round=self._round))
             self._safe(tf.flush)
             return ""
