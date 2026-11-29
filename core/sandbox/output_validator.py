@@ -90,9 +90,32 @@ def check_obfuscation(content: str) -> str | None:
     Returns the reason string if obfuscation detected, None if clean.
     """
     for pattern, reason in _OBFUSCATION_PATTERNS:
+        if reason in _ESCAPE_RUN_REASONS:
+            # Escapes are obfuscation when they spell readable ASCII text
+            # (a hidden command such as \x72\x6d = "rm"). Binary data in a
+            # bytes literal (b'\x00\x22\x00\x00' while patching a file) and
+            # non-ASCII text (中文, CJK) are ordinary code: they
+            # blocked a binary-file fix outright (2026-11-28 agent bench).
+            if any(_spells_ascii_text(m.group(0)) for m in pattern.finditer(content)):
+                return reason
+            continue
         if pattern.search(content):
             return reason
     return None
+
+
+_ESCAPE_RUN_REASONS = ("hex-encoded payload", "unicode-escaped payload")
+_ESCAPE_UNIT = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4}))")
+
+
+def _spells_ascii_text(run: str) -> bool:
+    """True when an escape run decodes mostly to printable ASCII (letters,
+    digits, spaces, shell punctuation), i.e. text written in a hidden form."""
+    codes = [int(a or b, 16) for a, b in _ESCAPE_UNIT.findall(run)]
+    if not codes:
+        return False
+    printable = sum(1 for c in codes if 0x20 <= c < 0x7F)
+    return printable / len(codes) >= 0.75
 
 
 def validate_output(content: str) -> str | None:

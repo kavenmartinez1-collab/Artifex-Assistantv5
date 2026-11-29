@@ -164,6 +164,12 @@ def _is_bash_syntax(command):
     # Bash redirects with fd: 2>&1, 2>/dev/null
     if re.search(r"\d+>&\d+|/dev/null", command):
         return True
+    # Bash loops/conditionals: `for f in a b; do ...; done`, `if ...; then`.
+    # PowerShell has no do/done/then/fi keywords, and these went to
+    # PowerShell as a parse error (2026-11-28 agent bench).
+    if re.search(r"(;|^|\n)\s*(do|then)\b(?!\s*\{)|(;|^|\n)\s*(done|fi)\s*($|[;|&>\n])",
+                 command, re.MULTILINE):
+        return True
     # Check first word of command (strip leading env vars like VAR=val)
     stripped = re.sub(r"^(\w+=\S+\s+)*", "", command.strip())
     first_word = stripped.split()[0] if stripped.split() else ""
@@ -1305,8 +1311,15 @@ def run_shell_command(command, timeout=300, cwd=None):
             if use_bash and _GIT_BASH:
                 # Route bash-style commands through Git Bash
                 shell_used = "bash"
+                # Same python3/pip3 shim as the PowerShell prelude below: in
+                # Git Bash `python3` hit the Microsoft Store alias stub
+                # ("Python was not found"), which broke a model's script loop
+                # in the 2026-11-28 agent bench. Functions (exported for
+                # subshells) on the command's own line keep line numbers.
+                bash_prelude = ('python3() { python "$@"; }; pip3() { pip "$@"; }; '
+                                'export -f python3 pip3 2>/dev/null; ')
                 result = _run_capture(
-                    [_GIT_BASH, "-c", command],
+                    [_GIT_BASH, "-c", bash_prelude + command],
                     text=True, timeout=timeout,
                     cwd=cwd, env=_get_clean_env(), stdin=subprocess.DEVNULL,
                     encoding="utf-8", errors="replace",
@@ -2862,11 +2875,12 @@ def git_revert_last(file_path: str) -> tuple[bool, str]:
 
 # ─── Agent loop config (P3-T16 / P3-T17) ──────────────────────────────────
 
-# 30, not 10: a single-file feature took Qwen3.8 16-17 rounds through the real
-# loop (agent bench 2026-10-06, task A), and the automatic checks can add
-# rounds. Runaway runs are still stopped by the wall clock, the consecutive-
-# failure limit and the circuit breaker.
-MAX_AGENT_ROUNDS = int(os.environ.get("ARTIFEX_MAX_AGENT_ROUNDS", "30"))
+# 80, not 30: debugging an unfamiliar repo (find the cause in decompiled code,
+# write a binary-file reader, then the fix) took a local model 58-81 rounds
+# (pockie-repo bench 2026-11-28); 30 ended such runs mid-investigation. A
+# single-file feature still takes 8-17. Runaway runs are still stopped by the
+# wall clock, the consecutive-failure limit and the circuit breaker.
+MAX_AGENT_ROUNDS = int(os.environ.get("ARTIFEX_MAX_AGENT_ROUNDS", "80"))
 AGENT_KEY = os.environ.get("ARTIFEX_AGENT_KEY", "")
 
 # Explicit autonomous-completion marker: a line that is exactly @done(...) or

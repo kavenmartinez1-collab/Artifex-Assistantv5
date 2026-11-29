@@ -21,8 +21,10 @@ from core.sandbox import clear_policy_hooks
 @pytest.fixture(autouse=True)
 def _clean_hooks():
     clear_policy_hooks()
+    AgentRunner._TOK_SCALE_BY_MODEL.clear()   # the learned scale is per process
     yield
     clear_policy_hooks()
+    AgentRunner._TOK_SCALE_BY_MODEL.clear()
 
 
 class TestCountsToolCalls:

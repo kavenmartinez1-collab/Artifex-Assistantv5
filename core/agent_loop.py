@@ -95,7 +95,10 @@ class RunConfig:
     autonomy: AutonomyLevel = AutonomyLevel.GUIDED
     max_rounds: int = MAX_AGENT_ROUNDS
     wall_clock_s: float = 0.0            # 0 = no time limit
-    max_consecutive_failures: int = 3
+    # 8, not 3: writing a tricky script means a few crashing drafts in a row;
+    # 3 stopped a run that had just found the root cause (2026-11-28). The
+    # count still resets on every successful action.
+    max_consecutive_failures: int = 8
     context_window: int = 8192
     max_tokens: int = 2048
     temperature: float = 0.7
@@ -312,10 +315,14 @@ class AgentRunner:
     # Prompt size the engine reported when it refused a request for
     # overflowing the window (0 = the last failure was something else).
     _overflow_tokens = 0
-    # Real-tokens / heuristic ratio, learned from such a refusal. Strata has
-    # no /tokenize, so this is the only measurement of how far the chars/4
-    # estimate runs under on this run's content.
+    # Real-tokens / heuristic ratio. Strata has no /tokenize, so the chars/4
+    # estimate can run far under (x1.7-1.9 measured on agent runs, 2026-11-28).
+    # Learned from every reply's reported prompt_tokens (_learn_tok_scale) and
+    # from an overflow refusal (_recover_overflow); remembered per model for
+    # the life of the process, so the next run starts calibrated instead of
+    # overflowing once to find out.
     _tok_scale = 1.0
+    _TOK_SCALE_BY_MODEL: dict = {}
 
     def __init__(self, engine, *, build_system_prompt: Callable[[], str],
                  emit: Optional[Callable[[AgentEvent], None]] = None,
@@ -336,6 +343,7 @@ class AgentRunner:
         self.gate = gate if gate is not None else GateState()
         self.breaker = breaker if breaker is not None else CircuitBreaker()
         self.approvals = approvals if approvals is not None else ApprovalMemory()
+        self._tok_scale = self._TOK_SCALE_BY_MODEL.get(self._model_key(), 1.0)
         self._round = 0
         self._actions_run = 0
         self._t0 = 0.0
@@ -347,6 +355,10 @@ class AgentRunner:
         self._verifier = None
         self._done_holds = 0
         self._notes: List[str] = []
+        # Files read this run (path -> rounds): pinned after a compaction so
+        # the agent does not re-read what it already knows (2026-11-28: a
+        # long run read the same 400-line file five times across compactions).
+        self._files_read: dict = {}
         self._repo_map = ""
         # Native tool calling (core.native_agent_tools): the engine entry is
         # marked native_tools and its generate_streaming takes `tools`.
@@ -420,6 +432,7 @@ class AgentRunner:
             self._verifier = None
             if not session:
                 self._notes = []
+                self._files_read = {}
                 self._untrusted = self._untrusted_next = False
             # A session builds the map once: rebuilding it per turn would
             # change the system prompt and throw the prompt cache away.
@@ -1102,7 +1115,11 @@ class AgentRunner:
                 "Preserve: the goal and constraints, decisions made and why, "
                 "exact file paths / commands / identifiers touched, key tool "
                 "findings (values, line numbers, error messages), current "
-                "state, and what remains to be done. Dense bullet lines.\n\n"
+                "state, and what remains to be done. For every file that was "
+                "read, one line with what it showed. State the current "
+                "hypothesis and what has been ruled out. If the transcript "
+                "starts with an earlier COMPACTED SUMMARY, carry every fact of "
+                "it forward (merge, do not drop). Dense bullet lines.\n\n"
                 + transcript},
         ]
 
@@ -1122,10 +1139,13 @@ class AgentRunner:
                 raise GenerationAborted()
             parts.append(t)
 
+        # 768 tokens dropped findings on long runs (each compaction re-summarized
+        # the last summary into the same small space); scale with the window.
+        summary_tokens = min(2048, max(768, budget // 40))
         try:
             resp = self.engine.generate_streaming(
-                prompt, max_tokens=768, temperature=0.3, on_token=on_tok,
-                **kwargs)
+                prompt, max_tokens=summary_tokens, temperature=0.3,
+                on_token=on_tok, **kwargs)
         except GenerationAborted:
             return None
         text = resp if isinstance(resp, str) and resp else "".join(parts)
@@ -1155,14 +1175,26 @@ class AgentRunner:
 
     _NOTES_HEADER = "[PINNED NOTES — written by you earlier in this run]"
 
+    _FILES_HEADER = ("[FILES ALREADY READ this run — their content is summarized "
+                     "above; re-read only the exact lines you still need]")
+
     def _pin_notes(self, history):
         """Put the model's @note()s back right after the goal, once, after a
-        compaction (the synopsis alone may drop them)."""
-        if not self._notes:
+        compaction (the synopsis alone may drop them), followed by the list of
+        files already read."""
+        if not self._notes and not self._files_read:
             return history
-        body = self._NOTES_HEADER + "\n" + "\n".join(f"- {n}" for n in self._notes)
+        lines = []
+        if self._notes:
+            lines += [self._NOTES_HEADER] + [f"- {n}" for n in self._notes]
+        if self._files_read:
+            lines.append(self._FILES_HEADER)
+            for path, rounds in list(self._files_read.items())[-60:]:
+                lines.append(f"- {path} (round {', '.join(map(str, rounds[-4:]))})")
+        body = "\n".join(lines)
         out = [m for m in history
-               if not str(m.get("content", "")).startswith(self._NOTES_HEADER)]
+               if not str(m.get("content", "")).startswith(
+                   (self._NOTES_HEADER, self._FILES_HEADER))]
         at = 1
         if len(out) > 1 and out[1].get("role") == "user":
             at = 2   # after the pinned goal
@@ -1230,6 +1262,31 @@ class AgentRunner:
             kwargs["reasoning_effort"] = self.config.reasoning_effort
         return kwargs
 
+    def _model_key(self) -> str:
+        e = self.engine
+        return str(getattr(e, "model_name", None) or getattr(e, "name", None)
+                   or type(e).__name__)
+
+    def _learn_tok_scale(self, active, prompt_tokens) -> None:
+        """Calibrate the chars/4 estimate against the prompt size the engine
+        reported for this very request (tool schema and template included, so
+        it errs high, which is the safe side). Rises at once when the estimate
+        ran under; eases back slowly; never below 1.0 (engines whose estimate
+        is fine keep today's behavior) or above 3.0."""
+        from core.inference import _count_tokens
+        if not isinstance(prompt_tokens, (int, float)) or prompt_tokens <= 0:
+            return
+        est = _count_tokens(active)
+        if est < 2000:   # tiny prompts: fixed overhead dominates the ratio
+            return
+        measured = prompt_tokens / est
+        if measured * 1.05 > self._tok_scale:
+            scale = measured * 1.05
+        else:
+            scale = self._tok_scale * 0.9 + measured * 1.05 * 0.1
+        self._tok_scale = min(max(scale, 1.0), 3.0)
+        self._TOK_SCALE_BY_MODEL[self._model_key()] = self._tok_scale
+
     def _recover_overflow(self, history, active):
         """After the engine refused `active` for overflowing the window:
         raise the token scale to what it measured, force a compaction and
@@ -1240,6 +1297,7 @@ class AgentRunner:
         # Measured on the whole prompt (tool schema and template included),
         # plus 5% so the retry is not cut to the exact edge again.
         self._tok_scale = min(max(self._tok_scale, real / est * 1.05), 3.0)
+        self._TOK_SCALE_BY_MODEL[self._model_key()] = self._tok_scale
         ctx = self._engine_ctx()
         _log.warning("Context overflow: engine counted %d tok, estimate %d "
                      "(x%.2f) — compacting and retrying the round",
@@ -1343,6 +1401,7 @@ class AgentRunner:
             k: stats[k] for k in ("prompt_tokens", "completion_tokens",
                                   "predicted_per_second")
             if isinstance(stats.get(k), (int, float)) and stats.get(k)}
+        self._safe(lambda: self._learn_tok_scale(active, stats.get("prompt_tokens")))
         if self._native:
             self._last_calls = list(stats.get("tool_calls") or [])
         return resp if isinstance(resp, str) and resp else "".join(parts)
@@ -1350,6 +1409,12 @@ class AgentRunner:
     def _on_action_complete(self, action, ok, pending_edits):
         """Auto-commit a successful edit; auto-revert this round's edits on a
         failed python/shell run (so a broken test rolls back automatically)."""
+        if action.type == "read_file" and ok:
+            path = str(action.content or "").split("|", 1)[0].strip().strip('"\'')
+            if path:
+                rounds = self._files_read.setdefault(path, [])
+                if not rounds or rounds[-1] != self._round:
+                    rounds.append(self._round)
         if action.type == "edit_file" and ok:
             path = action.content.split("\x00", 1)[0].strip()
             if path:

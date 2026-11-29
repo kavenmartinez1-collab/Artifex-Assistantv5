@@ -278,6 +278,26 @@ _PATH_LIKE = re.compile(
 _REMOTE_URL = re.compile(r"\b(?:https?|ftp|wss?)://[^\s'\"<>]+", re.IGNORECASE)
 _CLOSING_TAG = re.compile(r"/[A-Za-z][\w:-]*")
 
+# Not files (2026-11-28 agent bench: each of these blocked ordinary commands
+# and code as "outside sandbox"):
+#   - the null/stdio devices: `2>/dev/null`
+_DEVICE_PATHS = ("/dev/null", "/dev/stdout", "/dev/stderr")
+#   - code that merely contains a slash: floor division `n//8`, `(a+b)/2`,
+#     `split('/')[-1]`, a bare `//` — a rooted token whose first character
+#     after the slashes is a digit, a quote, a bracket or punctuation
+_CODE_SLASH = re.compile(r"[/\\]+(?:$|\d|['\"()\[\],;+*%=&|.](?![\w/\\]))")
+#   - escaped regex/string fragments such as '\\decompiled\\' (PowerShell
+#     -notmatch patterns): a backslash token that ends in a backslash + quote
+_ESCAPED_FRAGMENT = re.compile(r"\\['\"]+[)\],;]*$")
+#   - regex escapes in grep/sed patterns: "\.tab", "^\[1\]" — a backslash
+#     token in which EVERY backslash escapes a regex metacharacter (a real
+#     rooted path such as \.ssh\id_rsa has a backslash before a name and is
+#     kept)
+_REGEX_ESCAPES = re.compile(r"(?:\\[.\[\](){}*+?|^$]|[^\\/])+")
+# Git Bash / MSYS drive paths: /c/Users/x is C:/Users/x, not \c\Users\x on the
+# current drive (which put the agent's own workspace "outside").
+_MSYS_DRIVE = re.compile(r"^/([A-Za-z])/")
+
 
 def _path_candidates(content: str) -> list[str]:
     """Path-like tokens in shell/python text, in order, without repeats."""
@@ -291,6 +311,17 @@ def _path_candidates(content: str) -> list[str]:
                 and text[m.end():m.end() + 1] == ">"
                 and _CLOSING_TAG.fullmatch(cand)):
             continue
+        if cand.rstrip(";)|&'\"") in _DEVICE_PATHS:
+            continue
+        if cand[:1] == "\\" and _REGEX_ESCAPES.fullmatch(cand):
+            continue
+        if cand[:1] in "/\\" and _CODE_SLASH.match(cand):
+            continue
+        if cand[:1] == "\\" and _ESCAPED_FRAGMENT.search(cand):
+            continue
+        d = _MSYS_DRIVE.match(cand)
+        if d:
+            cand = d.group(1).upper() + ":" + cand[2:]
         if cand not in seen:
             seen.add(cand)
             out.append(cand)

@@ -42,7 +42,15 @@ _BLOCKED_PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"\beval\b.*\$\(", re.IGNORECASE),
      "eval with command substitution"),
 
-    (re.compile(r"python[23]?\s+-c\s+.*import\s+(os|subprocess|shutil)", re.IGNORECASE),
+    # Inline python that imports os/subprocess/shutil AND calls something
+    # that runs or destroys. The import alone used to be enough, which
+    # blocked the most common inspection one-liner,
+    # `python -c "import os; print(os.listdir('x'))"` (2026-11-28 agent
+    # bench); paths in the text are still checked by the fs sandbox.
+    (re.compile(r"python[23]?\s+-c\s+.*import\s+(os|subprocess|shutil)\b.*"
+                r"(\bsystem\s*\(|\bpopen|\bremove\s*\(|\bunlink\s*\(|\brmtree|\brmdir|"
+                r"\brename\s*\(|\breplace\s*\(|\bmove\s*\(|subprocess\.|\bexec[lv]|"
+                r"\bspawn|\bkill\s*\(|\bchmod\s*\()", re.IGNORECASE | re.DOTALL),
      "inline python with dangerous imports"),
 
     (re.compile(r"\bnc\b.*-[le]", re.IGNORECASE),
@@ -149,12 +157,19 @@ def scrub_env(env: dict[str, str] | None = None) -> dict[str, str]:
 
 # ── Policy hook ──────────────────────────────────────────────────────────────
 
+_SHELL_ONLY_REASONS = ("at job scheduling",)
+
+
 def _proc_sandbox_hook(action_type: str, content: str, risk: RiskLevel):
     """Policy hook that checks shell/python commands against the blocklist."""
     if action_type not in ("shell", "python"):
         return None
 
     reason = check_command_blocked(content)
+    # `at 12:00 ...` is a shell command; in python code the same text is a
+    # string (print("found at 0x10")) and blocked a script (2026-11-28).
+    if reason in _SHELL_ONLY_REASONS and action_type == "python":
+        reason = None
     if reason:
         return PolicyDecision(
             allowed=False,
