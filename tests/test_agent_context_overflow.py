@@ -132,7 +132,9 @@ def test_overflow_compacts_and_retries_instead_of_failing():
     runner = AgentRunner(eng, build_system_prompt=lambda: "sys",
                          emit=events.append, config=cfg)
     # Under the compaction trigger by the estimate, far over ctx for real.
-    hist = _long_history(ctx, cfg.max_tokens, 0.8)
+    # (0.65: since the proactive model compaction landed, 0.8 crosses the
+    # trigger by the estimate alone and never reaches the engine's refusal.)
+    hist = _long_history(ctx, cfg.max_tokens, 0.65)
     res = runner.run("Hi", hist)
 
     assert res.status == "done"
