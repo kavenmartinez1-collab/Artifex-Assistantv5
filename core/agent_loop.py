@@ -154,6 +154,13 @@ class RunConfig:
     # (core/repo_map.py, ~3.5k tokens) in the system prompt, computed once per
     # run so the prompt prefix stays cacheable.
     repo_map: bool = True
+    # core/agent_assist.py: re-run a read-only command after an edit to a file
+    # it uses and show how its output changed, diff repeated runs, point a new
+    # script at the repo's own code that uses the same names, a stall check-in
+    # after 6 edits of one file, untested edits kept across compaction, and a
+    # checkpoint every `checkpoint_every` rounds (0 = none).
+    assist: bool = True
+    checkpoint_every: int = 15
     # "auto": before the loop, the model writes a short step plan
     # (core/agent_plan.py); a plan of 2+ steps runs each step in a FRESH
     # context holding only the goal, the plan and the earlier steps'
@@ -325,6 +332,7 @@ class AgentRunner:
     _TOK_SCALE_BY_MODEL: dict = {}
     # Class defaults for runners built without __init__ (tests); see __init__.
     _compact_hold = 0
+    _assist = None
     _last_active = None
     _last_gen_kwargs: dict = {}
 
@@ -372,6 +380,7 @@ class AgentRunner:
         # saved (almost) nothing (2026-12-01: a failed synopsis + no-op key
         # points were retried every round, ~6.5 min of prefill each on Inkling).
         self._compact_hold = 0
+        self._assist = None
         self._repo_map = ""
         # Native tool calling (core.native_agent_tools): the engine entry is
         # marked native_tools and its generate_streaming takes `tools`.
@@ -451,6 +460,8 @@ class AgentRunner:
             # change the system prompt and throw the prompt cache away.
             if not (session and self._repo_map):
                 self._repo_map = self._build_repo_map() if self.config.repo_map else ""
+            if not (session and self._assist is not None):
+                self._assist = self._new_assist()
         self._round = 0
         self._done_holds = 0
         self.goal = goal or ""
@@ -768,6 +779,8 @@ class AgentRunner:
                 self.emit(AgentEvent("action_started", action=action, round=rnd))
                 if action.type == "edit_file":
                     self._before_edit(action)
+                if self._assist is not None:
+                    self._safe(lambda: self._assist.before_action(action))
                 # A stop while the command runs ends its whole process tree
                 # instead of waiting out the timeout (up to five minutes).
                 set_cancel_check(lambda: self.control.stop_requested)
@@ -819,6 +832,9 @@ class AgentRunner:
                     # The model has to be told: it otherwise goes on as if
                     # its edits were still in the files.
                     cached = f"{cached}\n\n{revert_note}" if cached else revert_note
+                assist_note = self._assist_after_action(action, ok, out, rnd)
+                if assist_note:
+                    cached = f"{cached}\n\n{assist_note}" if cached else assist_note
                 self.emit(AgentEvent("action_result", action=action,
                                      success=ok, output=out, round=rnd))
                 outputs.append(f"[{action.type}] `{action.display}`:\n{cached}")
@@ -835,6 +851,7 @@ class AgentRunner:
                     outputs.append(check)
                     if "IMPORT BROKEN" in check or "REGRESSIONS" in check:
                         deferred_done_ok = False
+            outputs.extend(self._assist_after_round(rnd, round_edits))
 
             # Human gate checkpoint (round interval / action cap / risk budget).
             greason = self.gate.should_gate(rnd)
@@ -1159,8 +1176,8 @@ class AgentRunner:
                 "read, one line with what it showed. State the current "
                 "hypothesis and what has been ruled out. If the transcript "
                 "starts with an earlier COMPACTED SUMMARY, carry every fact of "
-                "it forward (merge, do not drop). Dense bullet lines.\n\n"
-                + transcript},
+                "it forward (merge, do not drop). Dense bullet lines."
+                + self._assist_synopsis() + "\n\n" + transcript},
         ]
 
         import inspect
@@ -1233,7 +1250,7 @@ class AgentRunner:
         if not self._last_active:
             return ""
         req = list(self._last_active) + [
-            {"role": "user", "content": self._SYNOPSIS_REQUEST}]
+            {"role": "user", "content": self._SYNOPSIS_REQUEST + self._assist_synopsis()}]
         parts = []
 
         def on_tok(t):
@@ -1253,6 +1270,68 @@ class AgentRunner:
         text = resp if isinstance(resp, str) and resp else "".join(parts)
         summary = strip_think_blocks(text).strip()
         return summary if len(summary) >= 40 else ""
+
+    # -- run assists (core/agent_assist.py) ----------------------------------
+
+    def _new_assist(self):
+        if not self.config.assist:
+            return None
+        try:
+            from core.agent_assist import RunAssist
+            return RunAssist(checkpoint_every=self.config.checkpoint_every)
+        except Exception as e:  # a helper must never break the run
+            _log.warning("run assist unavailable: %s", e)
+            return None
+
+    def _assist_after_action(self, action, ok, out, rnd) -> str:
+        if self._assist is None:
+            return ""
+        try:
+            return self._assist.after_action(action, ok, out, rnd)
+        except Exception as e:  # noqa: BLE001
+            _log.warning("assist after_action failed: %s", e)
+            return ""
+
+    def _assist_rerun(self, action):
+        """Re-run one of the model's own earlier commands for the assist:
+        the same policy check as any action, outside the breaker's count."""
+        decision = check_policy(action.type, action.content)
+        if not decision.allowed:
+            return False, f"[not re-run: {decision.reason}]"
+        self.emit(AgentEvent("auto_rerun", action=action, round=self._round))
+        set_cancel_check(lambda: self.control.stop_requested)
+        try:
+            ok, out = run_agent_action(action, policy_check=False)
+        finally:
+            set_cancel_check(None)
+        self.emit(AgentEvent("auto_rerun_result", action=action, success=ok,
+                             output=out or "", round=self._round))
+        return ok, out or ""
+
+    def _assist_after_round(self, rnd, round_edits) -> List[str]:
+        if self._assist is None:
+            return []
+        used = (time.monotonic() - self._t0) / 60 if getattr(self, "_t0", None) else 0.0
+        try:
+            notes = self._assist.after_round(
+                rnd, round_edits, run=self._assist_rerun, goal=self.goal,
+                max_rounds=self.config.max_rounds, minutes_used=used,
+                minutes_total=self.config.wall_clock_s / 60,
+                checkpoint=not self.config.interactive)
+        except Exception as e:  # noqa: BLE001
+            _log.warning("assist after_round failed: %s", e)
+            return []
+        for n in notes:
+            self.emit(AgentEvent("assist", text=n, round=rnd))
+        return notes
+
+    def _assist_synopsis(self) -> str:
+        if self._assist is None:
+            return ""
+        try:
+            return self._assist.synopsis_note()
+        except Exception:  # noqa: BLE001
+            return ""
 
     def _build_repo_map(self) -> str:
         import os
@@ -1275,7 +1354,13 @@ class AgentRunner:
         """Put the model's @note()s back right after the goal, once, after a
         compaction (the synopsis alone may drop them), followed by the list of
         files already read."""
-        if not self._notes and not self._files_read:
+        measured = ""
+        if self._assist is not None:
+            try:
+                measured = self._assist.pinned_state()
+            except Exception as e:  # noqa: BLE001
+                _log.warning("assist pinned state failed: %s", e)
+        if not self._notes and not self._files_read and not measured:
             return history
         lines = []
         if self._notes:
@@ -1284,10 +1369,13 @@ class AgentRunner:
             lines.append(self._FILES_HEADER)
             for path, rounds in list(self._files_read.items())[-60:]:
                 lines.append(f"- {path} (round {', '.join(map(str, rounds[-4:]))})")
+        if measured:
+            lines.append(measured)
         body = "\n".join(lines)
+        from core.agent_assist import RunAssist
         out = [m for m in history
                if not str(m.get("content", "")).startswith(
-                   (self._NOTES_HEADER, self._FILES_HEADER))]
+                   (self._NOTES_HEADER, self._FILES_HEADER, RunAssist.PINNED_HEADER))]
         at = 1
         if len(out) > 1 and out[1].get("role") == "user":
             at = 2   # after the pinned goal
