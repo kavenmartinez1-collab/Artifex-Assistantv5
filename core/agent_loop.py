@@ -323,6 +323,10 @@ class AgentRunner:
     # overflowing once to find out.
     _tok_scale = 1.0
     _TOK_SCALE_BY_MODEL: dict = {}
+    # Class defaults for runners built without __init__ (tests); see __init__.
+    _compact_hold = 0
+    _last_active = None
+    _last_gen_kwargs: dict = {}
 
     def __init__(self, engine, *, build_system_prompt: Callable[[], str],
                  emit: Optional[Callable[[AgentEvent], None]] = None,
@@ -359,6 +363,15 @@ class AgentRunner:
         # the agent does not re-read what it already knows (2026-11-28: a
         # long run read the same 400-line file five times across compactions).
         self._files_read: dict = {}
+        # The prompt + generation kwargs of the last successful round: the
+        # model synopsis is asked for as the next turn of that exact prompt,
+        # so the server's prompt cache covers everything but the request.
+        self._last_active: Optional[list] = None
+        self._last_gen_kwargs: dict = {}
+        # History size below which compaction is not retried after one that
+        # saved (almost) nothing (2026-12-01: a failed synopsis + no-op key
+        # points were retried every round, ~6.5 min of prefill each on Inkling).
+        self._compact_hold = 0
         self._repo_map = ""
         # Native tool calling (core.native_agent_tools): the engine entry is
         # marked native_tools and its generate_streaming takes `tools`.
@@ -1031,6 +1044,26 @@ class AgentRunner:
                 / self._tok_scale)
         if token_count <= trigger:
             return history, False
+        if token_count < self._compact_hold:
+            return history, False   # last attempt saved nothing; wait for growth
+        new_hist, did = self._compact_attempt(history, engine_ctx,
+                                              context_window, token_count,
+                                              trigger)
+        new_count = _count_tokens(new_hist) if did else token_count
+        if new_count > token_count * 0.9:
+            # Saved under 10%: the pre-flight trimmer keeps the prompt
+            # fitting; try again only after the history has grown by a tenth
+            # of the trigger instead of paying for another attempt each round.
+            self._compact_hold = token_count + max(trigger // 10, 1000)
+            _log.info("compaction saved %d tok - next attempt at %d tok",
+                      token_count - new_count, self._compact_hold)
+        else:
+            self._compact_hold = 0
+        return new_hist, did
+
+    def _compact_attempt(self, history, engine_ctx, context_window,
+                         token_count, trigger):
+        from core.inference import _count_tokens, auto_compact_if_needed
         # auto_compact_if_needed() has its OWN trigger — a fraction of raw
         # ctx — and re-checks it. With ours now derived from the input
         # budget the two can disagree, and a history that passed our check
@@ -1055,6 +1088,9 @@ class AgentRunner:
         new_hist, did = auto_compact_if_needed(history, engine_ctx,
                                                context_window,
                                                threshold=fallback_frac)
+        # Too few messages to fold returns the history unchanged: that is not
+        # a compaction (it used to be reported as "key points: N -> N tok").
+        did = did and _count_tokens(new_hist) < token_count
         if did:
             self.emit(AgentEvent(
                 "compacted", round=self._round,
@@ -1092,6 +1128,10 @@ class AgentRunner:
         old = compressible[:len(compressible) - len(recent)]
         if not old:
             return None
+
+        summary = self._synopsis_from_cache()
+        if summary:
+            return self._with_summary(history, pinned, recent, summary)
 
         transcript = "\n\n".join(
             f"[{m.get('role', '?')}]\n{m.get('content', '')}" for m in old)
@@ -1142,6 +1182,11 @@ class AgentRunner:
         # 768 tokens dropped findings on long runs (each compaction re-summarized
         # the last summary into the same small space); scale with the window.
         summary_tokens = min(2048, max(768, budget // 40))
+        if getattr(self.engine, "_reasoning_always", False):
+            # The template cannot switch reasoning off (Inkling 2): the think
+            # block, dropped from the reply, comes out of the same budget, and
+            # at 1.2K tokens it used them all (2026-12-01: every synopsis empty).
+            summary_tokens += 2048
         try:
             resp = self.engine.generate_streaming(
                 prompt, max_tokens=summary_tokens, temperature=0.3,
@@ -1152,7 +1197,10 @@ class AgentRunner:
         summary = strip_think_blocks(text).strip()
         if len(summary) < 40:   # empty / degenerate — let key points handle it
             return None
+        return self._with_summary(history, pinned, recent, summary)
 
+    @staticmethod
+    def _with_summary(history, pinned, recent, summary):
         result = [history[0]]
         if pinned:
             result.append(pinned)
@@ -1160,6 +1208,51 @@ class AgentRunner:
                        "[EARLIER SESSION — COMPACTED SUMMARY]\n" + summary})
         result.extend(recent)
         return result
+
+    _SYNOPSIS_REQUEST = (
+        "[CONTEXT COMPACTION — not a new task] The session above is about to be "
+        "replaced by a summary; the newest messages stay visible verbatim. Do "
+        "not call tools or take an action. Write the summary now so you can "
+        "continue seamlessly from it alone: the goal and constraints, decisions "
+        "made and why, exact file paths / commands / identifiers touched, key "
+        "tool findings (values, line numbers, error messages), one line per "
+        "file read with what it showed, the current hypothesis, what has been "
+        "ruled out, and what remains to be done. If an earlier COMPACTED "
+        "SUMMARY is above, carry every fact of it forward. Dense bullet lines, "
+        "at most about 800 words. Output only the summary.")
+
+    def _synopsis_from_cache(self) -> str:
+        """The synopsis written as the next turn of the last prompt sent.
+
+        Same messages, tools and template settings as that round, so the
+        server re-reads only the request (a separate transcript prompt is a
+        full prefill: ~6.5 min for 37K tokens on Inkling). Returns "" when
+        there is no previous round or the reply holds no usable summary; the
+        caller then falls back to the transcript prompt."""
+        from core.inference import strip_think_blocks
+        if not self._last_active:
+            return ""
+        req = list(self._last_active) + [
+            {"role": "user", "content": self._SYNOPSIS_REQUEST}]
+        parts = []
+
+        def on_tok(t):
+            if self.control.stop_requested:
+                raise GenerationAborted()
+            parts.append(t)
+
+        try:
+            resp = self.engine.generate_streaming(
+                req, max_tokens=self.config.max_tokens, temperature=0.3,
+                on_token=on_tok, **dict(self._last_gen_kwargs))
+        except GenerationAborted:
+            return ""
+        except Exception as e:
+            _log.warning("cached synopsis failed (%s) - transcript prompt", e)
+            return ""
+        text = resp if isinstance(resp, str) and resp else "".join(parts)
+        summary = strip_think_blocks(text).strip()
+        return summary if len(summary) >= 40 else ""
 
     def _build_repo_map(self) -> str:
         import os
@@ -1394,6 +1487,8 @@ class AgentRunner:
             return ""
         self._safe(tf.flush)
         keep_thinking()
+        self._last_active = list(active)
+        self._last_gen_kwargs = dict(gen_kwargs)
         stats = getattr(self.engine, "_last_gen_stats", None) or {}
         if not isinstance(stats, dict):
             stats = {}

@@ -189,8 +189,14 @@ class TestAgentModelCompaction:
 
     def test_degenerate_summary_falls_back_to_key_points(self):
         r = self._runner(summary="ok")   # < 40 chars — rejected
-        new_hist, did = r._compact_if_needed(self._big_history(), 32000, 15)
-        assert did
+        # enough messages that key points have something to fold (with too few
+        # the fallback returns the history unchanged, which is not a compaction)
+        hist = self._big_history()
+        for i in range(10, 40):
+            hist.append({"role": "assistant", "content": f"round {i}"})
+            hist.append({"role": "user", "content": f"[TOOL OUTPUT] {i} " + "z" * 900})
+        new_hist, did = r._compact_if_needed(hist, 32000, 15)
+        assert did and _count_tokens(new_hist) < _count_tokens(hist)
         # key-point compactor's tag, not the model synopsis tag
         assert any("key points" in e.reason for e in r.events)
 

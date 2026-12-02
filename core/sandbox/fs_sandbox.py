@@ -315,6 +315,13 @@ def _path_candidates(content: str) -> list[str]:
             continue
         if cand[:1] == "\\" and _REGEX_ESCAPES.fullmatch(cand):
             continue
+        # ...also when the token ends at a grep alternation / group escape:
+        # in "tollgate\.s14661\|other" the token stops at "|", leaving
+        # "\.s14661\" whose last backslash escapes the "|" outside it.
+        if (cand[:1] == "\\" and cand.endswith("\\")
+                and text[m.end():m.end() + 1] in ("|", ")", "}")
+                and _REGEX_ESCAPES.fullmatch(cand[:-1])):
+            continue
         if cand[:1] in "/\\" and _CODE_SLASH.match(cand):
             continue
         if cand[:1] == "\\" and _ESCAPED_FRAGMENT.search(cand):
