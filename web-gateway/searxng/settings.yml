@@ -11,7 +11,8 @@ general:
   enable_metrics: false
 
 search:
-  safe_search: 0
+  # 1 = moderate (2026-12-03: 0 let adult sites into technical searches)
+  safe_search: 1
   autocomplete: ""
   default_lang: "en"
   formats:
@@ -69,6 +70,13 @@ engines:
     engine: arxiv
     shortcut: ax
     disabled: false
+
+  # Off (2026-12-03): its results come back as "http:///go/v1/..." links with no host,
+  # which web_read cannot open.
+  - name: brave
+    engine: brave
+    shortcut: br
+    disabled: true
 
 outgoing:
   # Connection pooling

@@ -1547,9 +1547,14 @@ def run_web_search(query, max_results=8):
 
     # --- Layer 0: Web Gateway (preferred — sanitized, SearXNG-backed) ---
     if _check_gateway():
-        ok, data = _gateway_post("/search", {"query": query, "max_results": max_results})
-        if ok and data.get("results"):
-            gw_results = data["results"]
+        ok, data = _gateway_post("/search", {"query": query, "max_results": max_results + 5})
+        # Drop results whose URL has no host (SearXNG's Brave engine returns
+        # "http:///go/v1/..." redirect stubs): web_read can never open them, and a
+        # model that picks one wastes the read on "No hostname in URL".
+        from urllib.parse import urlparse
+        gw_results = [r for r in ((data or {}).get("results") or [] if ok else [])
+                      if urlparse(r.get("url", "")).hostname][:max_results]
+        if gw_results:
             first = _remember_search_results([
                 {"title": r.get("title", ""), "url": r.get("url", ""), "body": r.get("snippet", "")}
                 for r in gw_results
