@@ -2202,7 +2202,7 @@ def run_web_read(ref):
 
     # --- Gateway path (preferred — sanitized + prompt injection detection) ---
     if _check_gateway():
-        ok, data = _gateway_post("/fetch", {"url": url})
+        ok, data = _gateway_post("/fetch", {"url": url, "max_chars": _WEB_READ_TRUNCATE})
         if ok:
             text = data.get("text", "")
             gw_title = data.get("title") or title or url

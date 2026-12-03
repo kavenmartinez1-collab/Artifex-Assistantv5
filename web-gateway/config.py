@@ -29,6 +29,16 @@ MAX_DOWNLOAD_BYTES = int(os.getenv("MAX_DOWNLOAD_BYTES", str(50 * 1024 * 1024)))
 MAX_EXTRACTED_TEXT = int(os.getenv("MAX_EXTRACTED_TEXT", str(500_000)))            # 500 KB text
 MAX_SEARCH_RESULTS = int(os.getenv("MAX_SEARCH_RESULTS", "10"))
 
+# ── PDF reading (/fetch) ─────────────────────────────────────────────────────
+# Parsed in a child process (pdf_text.py) with its own memory/CPU limits
+# (PDF_CHILD_MAX_MEM_MB / PDF_CHILD_MAX_CPU_S, read by the child).
+MAX_PDF_BYTES = int(os.getenv("MAX_PDF_BYTES", str(20 * 1024 * 1024)))   # 20 MB download
+MAX_PDF_PAGES = int(os.getenv("MAX_PDF_PAGES", "500"))        # pages whose text is extracted
+PDF_PARSE_TIMEOUT = int(os.getenv("PDF_PARSE_TIMEOUT", "45")) # seconds, wall clock
+PDF_WINDOW_CHARS = int(os.getenv("PDF_WINDOW_CHARS", "11000"))  # text per read (agent cap 12000)
+PDF_CACHE_DOCS = int(os.getenv("PDF_CACHE_DOCS", "4"))        # parsed PDFs kept for #page reads
+PDF_CACHE_TTL = int(os.getenv("PDF_CACHE_TTL", "1800"))       # seconds
+
 # ── Timeouts ─────────────────────────────────────────────────────────────────
 FETCH_TIMEOUT = int(os.getenv("FETCH_TIMEOUT", "15"))       # seconds
 DOWNLOAD_TIMEOUT = int(os.getenv("DOWNLOAD_TIMEOUT", "60"))  # seconds

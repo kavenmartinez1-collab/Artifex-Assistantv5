@@ -143,6 +143,23 @@ def extract_text(html: str, url: Optional[str] = None) -> dict:
     if not text:
         text = _strip_html_basic(html)
 
+    scanned = scan_text(text)
+    return {
+        "text": scanned["text"],
+        "title": title,
+        "author": author,
+        "date": date,
+        "warnings": scanned["warnings"],
+        "injection_found": scanned["injection_found"],
+    }
+
+
+def scan_text(text: str) -> dict:
+    """Prompt-injection scan of already-extracted text (HTML or PDF).
+
+    Returns {"text", "warnings", "injection_found"}; suspicious text comes back
+    wrapped in the UNTRUSTED WEB CONTENT markers.
+    """
     # --- Safety scanning ---
     warnings = []
     injection_found = False
@@ -174,14 +191,7 @@ def extract_text(html: str, url: Optional[str] = None) -> dict:
             "[END UNTRUSTED WEB CONTENT]"
         )
 
-    return {
-        "text": text,
-        "title": title,
-        "author": author,
-        "date": date,
-        "warnings": warnings,
-        "injection_found": injection_found,
-    }
+    return {"text": text, "warnings": warnings, "injection_found": injection_found}
 
 
 def _strip_html_basic(html: str) -> str:

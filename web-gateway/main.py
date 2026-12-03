@@ -26,8 +26,11 @@ from config import (
     FETCH_TIMEOUT, DOWNLOAD_TIMEOUT, SEARCH_TIMEOUT,
     RATE_LIMIT_SEARCH, RATE_LIMIT_FETCH, RATE_LIMIT_DOWNLOAD,
     GATEWAY_AUTH_TOKEN,
+    MAX_PDF_BYTES, MAX_PDF_PAGES, PDF_PARSE_TIMEOUT, PDF_WINDOW_CHARS,
+    PDF_CACHE_DOCS, PDF_CACHE_TTL,
 )
-from sanitizer import extract_text, sanitize_url, check_download_extension
+from sanitizer import extract_text, scan_text, sanitize_url, check_download_extension
+import pdf_text
 
 # ── Logging ──────────────────────────────────────────────────────────────────
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -224,6 +227,52 @@ async def search(req: SearchRequest, request: Request):
     }
 
 
+# ── PDF helpers ──────────────────────────────────────────────────────────────
+# Parsed PDFs kept briefly so "#page=N" follow-up reads don't download and
+# parse the file again. Text only; a few documents; expires after a TTL.
+import time as _time
+from collections import OrderedDict
+
+_pdf_cache: "OrderedDict[str, tuple[float, dict]]" = OrderedDict()
+
+
+def _pdf_cache_get(url: str) -> Optional[dict]:
+    hit = _pdf_cache.get(url)
+    if not hit:
+        return None
+    if _time.monotonic() - hit[0] > PDF_CACHE_TTL:
+        _pdf_cache.pop(url, None)
+        return None
+    _pdf_cache.move_to_end(url)
+    return hit[1]
+
+
+def _pdf_cache_put(url: str, doc: dict) -> None:
+    _pdf_cache[url] = (_time.monotonic(), doc)
+    _pdf_cache.move_to_end(url)
+    while len(_pdf_cache) > max(PDF_CACHE_DOCS, 1):
+        _pdf_cache.popitem(last=False)
+
+
+def _pdf_response(doc: dict, url: str, fragment: str, max_chars: Optional[int]) -> dict:
+    """One window of a parsed PDF, scanned like any web page."""
+    if "error" in doc:
+        text = f"[PDF could not be read: {doc['error']}]"
+        return {"url": url, "content_type": "application/pdf", "text": text,
+                "title": None, "warnings": [], "injection_found": False}
+    page, search = pdf_text.parse_fragment(fragment)
+    budget = min(max_chars or PDF_WINDOW_CHARS, PDF_WINDOW_CHARS)
+    scanned = scan_text(pdf_text.render(doc, url, page=page, search=search, budget=budget))
+    return {
+        "url": url + (f"#{fragment}" if fragment else ""),
+        "content_type": "application/pdf",
+        "text": scanned["text"],
+        "title": doc.get("title"),
+        "warnings": scanned["warnings"],
+        "injection_found": scanned["injection_found"],
+    }
+
+
 # ── Fetch ────────────────────────────────────────────────────────────────────
 
 @app.post("/fetch")
@@ -237,6 +286,13 @@ async def fetch(req: FetchRequest, request: Request):
     # Ensure scheme
     if not url.startswith(("http://", "https://")):
         url = "https://" + url
+    # "#page=N" / "#search=word" pick the window of a PDF; never sent upstream
+    url, _, fragment = url.partition("#")
+
+    # A PDF read again for another #page window comes from the cache
+    cached = _pdf_cache_get(url)
+    if cached is not None:
+        return _pdf_response(cached, url, fragment, req.max_chars)
 
     # Fetch page — safe_request validates the URL and every redirect hop
     # Streamed, and cut off at the cap: read whole, a link to a multi-GB file
@@ -245,13 +301,16 @@ async def fetch(req: FetchRequest, request: Request):
         resp = await safe_request("GET", url, timeout=FETCH_TIMEOUT, stream=True)
         try:
             resp.raise_for_status()
+            content_type = resp.headers.get("content-type", "")
+            is_pdf = ("application/pdf" in content_type
+                      or url.lower().split("?", 1)[0].endswith(".pdf"))
+            cap = MAX_PDF_BYTES if is_pdf else MAX_FETCH_BYTES
             body = bytearray()
             async for chunk in resp.aiter_bytes(65536):
                 body += chunk
-                if len(body) > MAX_FETCH_BYTES:
+                if len(body) > cap:
                     raise HTTPException(
-                        413, f"Page too large (over {MAX_FETCH_BYTES // 1024} KB)")
-            content_type = resp.headers.get("content-type", "")
+                        413, f"{'PDF' if is_pdf else 'Page'} too large (over {cap // 1024} KB)")
             encoding = resp.encoding or "utf-8"
             final_url = str(resp.url)
         finally:
@@ -265,21 +324,20 @@ async def fetch(req: FetchRequest, request: Request):
     except Exception as e:
         raise HTTPException(502, f"Fetch failed: {e}")
 
+    # PDF: text extracted in an isolated child process (pdf_text.py)
+    if is_pdf or bytes(body[:5]) == b"%PDF-":
+        doc = await pdf_text.extract_isolated(bytes(body), MAX_PDF_PAGES, PDF_PARSE_TIMEOUT)
+        if "error" not in doc:
+            _pdf_cache_put(url, doc)
+            if final_url != url:
+                _pdf_cache_put(final_url, doc)
+        log.info(f"PDF {final_url}: {doc.get('error') or str(doc.get('total_pages')) + ' pages'}")
+        return _pdf_response(doc, final_url, fragment, req.max_chars)
+
     try:
         html = bytes(body).decode(encoding, errors="replace")
     except LookupError:                 # a charset name Python doesn't know
         html = bytes(body).decode("utf-8", errors="replace")
-
-    # PDF detection
-    if "application/pdf" in content_type or url.lower().endswith(".pdf"):
-        return {
-            "url": url,
-            "content_type": "application/pdf",
-            "text": "[PDF content — use /download to save and process separately]",
-            "title": None,
-            "warnings": [],
-            "injection_found": False,
-        }
 
     # Extract and sanitize
     result = extract_text(html, url=url)

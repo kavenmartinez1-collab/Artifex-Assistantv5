@@ -19,7 +19,7 @@ COPY requirements.lock.txt .
 RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r requirements.lock.txt
 
 # Copy application
-COPY main.py sanitizer.py config.py ./
+COPY main.py sanitizer.py config.py pdf_text.py ./
 
 # Create quarantine directory (will be overlaid with tmpfs in docker-compose)
 RUN mkdir -p /quarantine

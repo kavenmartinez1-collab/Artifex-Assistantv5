@@ -42,7 +42,7 @@ TOOLS:
 - @trace_imports("path") — show import dependencies
 - @sysinfo() — this machine's specs: OS, CPU, RAM, GPUs, disks (use this, NOT shell commands)
 - @search("query") — web search
-- @web_read(N) or @web_read("url") — read web page or search result
+- @web_read(N) or @web_read("url") — read web page or search result (PDFs too: add #page=N or #search=word to the URL to move through one)
 - @download("url") — download file to cwd
 - @view_image("path") or @view_image("path", "question") — look at ONE image
   and get a text description back (works only when MODEL says Vision: YES)
@@ -202,7 +202,7 @@ TOOLS:
 - @trace_imports("path") — show import dependencies
 - @sysinfo() — this machine's specs: OS, CPU, RAM, GPUs, disks (use this, NOT shell commands)
 - @search("query") — web search
-- @web_read(N) or @web_read("url") — read web page or search result
+- @web_read(N) or @web_read("url") — read web page or search result (PDFs too: add #page=N or #search=word to the URL to move through one)
 - @download("url") — download file to cwd
 - ```bash``` — shell commands
 - ```python``` — Python code

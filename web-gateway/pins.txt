@@ -23,6 +23,7 @@ lxml_html_clean==0.4.5
 packaging==26.3
 pydantic==2.12.5
 pydantic_core==2.41.5
+pypdf==6.21.4
 python-dateutil==2.9.0.post0
 pytz==2026.5
 regex==2026.9.29

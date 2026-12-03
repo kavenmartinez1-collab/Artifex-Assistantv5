@@ -14,3 +14,4 @@ httpx==0.28.1
 trafilatura==2.0.0
 slowapi==0.1.9
 pydantic==2.12.5
+pypdf==6.21.4
