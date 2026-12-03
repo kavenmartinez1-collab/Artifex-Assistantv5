@@ -163,6 +163,7 @@ def test_new_script_is_pointed_at_repo_code_with_the_same_names(repo):
     notes = a.after_round(11, ["scratch/swflib.py"])
     note = next(n for n in notes if "EXISTING CODE" in n)
     assert "tools/export_frames.py lines" in note
+    assert "code, ln = h >> 6, h & 63" in note          # the lines themselves
     assert "other0" not in note
     assert a.after_round(12, []) == []                 # once per file
 
@@ -176,7 +177,21 @@ def test_sixth_edit_of_one_file_asks_for_verified_vs_assumed(repo):
         _ran(a, edit("scratch/lib.py"), "", r)
         out += a.after_round(r, ["scratch/lib.py"])
     stall = [n for n in out if "STALL CHECK" in n]
-    assert len(stall) == 1 and "6 times" in stall[0] and "VERIFIED" in stall[0]
+    assert len(stall) == 1 and "6 times" in stall[0]
+
+
+def test_stall_note_is_facts_only_with_the_earlier_outputs(repo):
+    a = RunAssist(str(repo))
+    cmd = shell("python scratch/run.py")
+    out = []
+    for r in range(1, 7):
+        _ran(a, edit("scratch/lib.py"), "", r)
+        _ran(a, cmd, f"value {r}", r)
+        out += a.after_round(r, ["scratch/lib.py"])
+    stall = next(n for n in out if "STALL CHECK" in n)
+    assert "round 3:" in stall and "value 3" in stall
+    for word in ("Before", "write two", "VERIFIED", "state ", "must"):
+        assert word not in stall
 
 
 def test_third_copy_of_a_script_is_a_stall(repo):
@@ -191,14 +206,42 @@ def test_third_copy_of_a_script_is_a_stall(repo):
 
 # -- checkpoint and compaction ------------------------------------------------
 
-def test_checkpoint_every_n_rounds(repo):
-    a = RunAssist(str(repo), checkpoint_every=15)
-    _ran(a, edit("scratch/lib.py"), "", 14)
-    assert not any("CHECKPOINT" in n for n in a.after_round(14, []))
-    cp = [n for n in a.after_round(15, [], goal="Fix the freeze", max_rounds=80,
-                                   minutes_used=30, minutes_total=120) if "CHECKPOINT" in n][0]
-    assert "Round 15 of 80" in cp and "30 of 120 minutes" in cp
-    assert "Fix the freeze" in cp and "scratch/lib.py (round 14)" in cp
+def test_progress_line_at_half_and_three_quarters_only(repo):
+    a = RunAssist(str(repo))
+    kw = dict(max_rounds=80, minutes_total=120)
+    got = []
+    for r, used in [(10, 20), (20, 59), (21, 61), (22, 62), (40, 80), (50, 91), (60, 100)]:
+        got += [(r, n) for n in a.after_round(r, [], minutes_used=used, **kw) if "PROGRESS" in n]
+    assert [r for r, _ in got] == [21, 50]
+    assert got[0][1] == "[PROGRESS] Round 21 of 80 · 61 of 120 minutes used."
+    assert a.after_round(70, [], progress=False, **kw) == []
+
+
+def test_harness_rerun_with_mostly_new_output_shows_the_new_output(repo):
+    a = RunAssist(str(repo))
+    cmd = shell("python scratch/run.py")
+    _ran(a, cmd, "\n".join(f"junk {i}" for i in range(40)), 18)
+    _ran(a, edit("scratch/lib.py"), "", 20)
+    new = "\n".join(f"tag {i}" for i in range(40))
+    notes = a.after_round(20, ["scratch/lib.py"], run=lambda act: (True, new))
+    note = next(n for n in notes if "AUTO-RERUN" in n)
+    assert "New output:" in note and "tag 0" in note and "junk 0" not in note
+
+
+def test_own_rerun_with_mostly_new_output_is_one_line(repo):
+    a = RunAssist(str(repo))
+    cmd = shell("python scratch/run.py")
+    _ran(a, cmd, "\n".join(f"junk {i}" for i in range(40)), 3)
+    note = _ran(a, cmd, "\n".join(f"tag {i}" for i in range(40)), 4)
+    assert note == "[AUTO-DIFF] Output differs from round 3 in most lines."
+
+
+def test_old_untested_edit_drops_out(repo):
+    a = RunAssist(str(repo))
+    _ran(a, edit("scratch/lib.py"), "", 10)
+    assert "scratch/lib.py" in a.synopsis_note()
+    _ran(a, shell("dir"), "x", 25)
+    assert a.synopsis_note() == "" and "lib.py" not in a.pinned_state()
 
 
 def test_untested_edits_and_latest_outputs_survive_compaction(repo):

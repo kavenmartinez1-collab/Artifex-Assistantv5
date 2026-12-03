@@ -156,11 +156,12 @@ class RunConfig:
     repo_map: bool = True
     # core/agent_assist.py: re-run a read-only command after an edit to a file
     # it uses and show how its output changed, diff repeated runs, point a new
-    # script at the repo's own code that uses the same names, a stall check-in
-    # after 6 edits of one file, untested edits kept across compaction, and a
-    # checkpoint every `checkpoint_every` rounds (0 = none).
+    # script at the repo's own code that uses the same names, a stall note
+    # after 6 edits of one file, untested edits kept across compaction, and
+    # (progress_notes) one line at half / three quarters of the budget.
+    # Facts only - no note asks the model for anything.
     assist: bool = True
-    checkpoint_every: int = 15
+    progress_notes: bool = True
     # "auto": before the loop, the model writes a short step plan
     # (core/agent_plan.py); a plan of 2+ steps runs each step in a FRESH
     # context holding only the goal, the plan and the earlier steps'
@@ -1278,7 +1279,7 @@ class AgentRunner:
             return None
         try:
             from core.agent_assist import RunAssist
-            return RunAssist(checkpoint_every=self.config.checkpoint_every)
+            return RunAssist(progress=self.config.progress_notes)
         except Exception as e:  # a helper must never break the run
             _log.warning("run assist unavailable: %s", e)
             return None
@@ -1317,7 +1318,7 @@ class AgentRunner:
                 rnd, round_edits, run=self._assist_rerun, goal=self.goal,
                 max_rounds=self.config.max_rounds, minutes_used=used,
                 minutes_total=self.config.wall_clock_s / 60,
-                checkpoint=not self.config.interactive)
+                progress=not self.config.interactive)
         except Exception as e:  # noqa: BLE001
             _log.warning("assist after_round failed: %s", e)
             return []

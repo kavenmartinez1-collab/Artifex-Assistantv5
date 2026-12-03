@@ -13,19 +13,24 @@ tag-header decode it never got right. Traced through its per-edit commits:
   * find_start.py .. find_start5.py: the same idea rewritten five times.
 
 RunAssist answers each one, all in the tool feedback (never the system prompt,
-so the server's prompt cache stays valid):
+so the server's prompt cache stays valid). Every note states measured facts
+and never asks for anything (v9 run: a "state what is PROVEN" checkpoint every
+15 rounds was ignored 3/3 times and only added text); in line with what other
+local-model harnesses do - event-triggered facts, real outputs, no check-ins:
   re-run    after an edit, re-run the last read-only command that used the
             edited file and show how its output changed (auto_rerun)
   diff      when a command runs again, its output is diffed against the last
             run, and after 3+ different outputs the earlier ones are listed
   existing  a newly created script is compared with the repo's own code of the
-            same language; files that use the same rare names are named with
-            their line range
-  untested  files edited since anything ran them are tracked, put in the
-            compaction request and pinned after it with the latest outputs
+            same language; the best match's lines are shown, up to two more
+            files are named
+  untested  files edited (in the last 10 rounds) since anything ran them are
+            put in the compaction request and pinned after it with the
+            latest outputs
   stall     the same file edited 6 / 12 times, or a 3rd/5th copy of a script
-            (find_start3.py ..): one "verified vs assumed" check-in
-  checkpoint every N rounds: rounds and minutes used, the goal, untested edits
+            (find_start3.py ..): the count and the earlier outputs of the
+            command that uses it
+  progress  one line at half and at three quarters of the round/time budget
 """
 from __future__ import annotations
 
@@ -52,7 +57,8 @@ _PY_FILE = re.compile(r"[\w./\\:-]+\.py\b")
 # line start, or after ";" / a quote: `python -c "import sys; import lib"`
 _IMPORT = re.compile(r"(?:^|[;\"'])\s*(?:from\s+([\w.]+)\s+import|import\s+([\w., ]+))", re.M)
 _SYSPATH = re.compile(r"sys\.path\.(?:insert|append)\([^)]*?['\"]([^'\"]+)['\"]")
-_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
+# not the "x08" of 0x08: hex literals made unrelated flag code look like a match
+_WORD = re.compile(r"(?<![0-9A-Za-z_])[A-Za-z_][A-Za-z0-9_]{2,}")
 _CODE_EXT = {".py", ".js", ".ts", ".mjs", ".sh", ".ps1", ".go", ".rs", ".c", ".h",
              ".cpp", ".hpp", ".cs", ".java", ".rb", ".lua", ".php"}
 _STOP = set("""
@@ -88,6 +94,13 @@ def _head(text: str, n: int, width: int = 140) -> List[str]:
     return out[:n]
 
 
+def _mostly_changed(old: str, new: str, n: int, cap: int = 24) -> bool:
+    """A diff is only readable when a few lines changed. When most did (or the
+    diff would be cut off), the new output itself says more."""
+    total = len((old or "").splitlines()) + len((new or "").splitlines())
+    return n > cap or (total > 12 and n > 0.6 * total)
+
+
 def _diff(old: str, new: str, cap: int = 24) -> Tuple[int, List[str]]:
     a, b = (old or "").splitlines(), (new or "").splitlines()
     if a == b:
@@ -102,15 +115,19 @@ class RunAssist:
     """One per run. Every public method is safe to call; failures are logged
     and swallowed by the caller (a helper must never break a run)."""
 
-    MAX_RERUNS_PER_ROUND = 2
+    MAX_RERUNS_PER_ROUND = 1
     STALL_EDITS = (6, 12)
     FAMILY_SIZES = (3, 5)
+    PROGRESS_MARKS = (0.5, 0.75)
+    UNTESTED_WINDOW = 10      # rounds: an older untested edit was dropped, not pending
 
-    def __init__(self, cwd: Optional[str] = None, *, checkpoint_every: int = 15,
+    def __init__(self, cwd: Optional[str] = None, *, progress: bool = True,
                  rerun: bool = True):
         self.cwd = os.path.abspath(cwd or os.getcwd())
-        self.checkpoint_every = checkpoint_every
+        self.progress = progress
         self.rerun = rerun
+        self._round = 0
+        self._progress_fired: set = set()
         self.cmds: Dict[str, _Cmd] = {}
         self.dirty: Dict[str, int] = {}          # abs path -> round edited, not run since
         self.edits: Dict[str, List[int]] = {}    # abs path -> rounds edited
@@ -215,6 +232,7 @@ class RunAssist:
         """Bookkeeping after one action. Returns a note for that action's
         output ('' for none): how a re-run command's output changed."""
         t = getattr(action, "type", "")
+        self._round = max(self._round, rnd)
         if t == "edit_file":
             if ok:
                 ap = self._abs(str(action.content).split("\x00", 1)[0])
@@ -239,7 +257,14 @@ class RunAssist:
             self.dirty.pop(f, None)
         return note
 
+    def _recent_dirty(self) -> Dict[str, int]:
+        return {p: r for p, r in self.dirty.items()
+                if r >= self._round - self.UNTESTED_WINDOW}
+
     def _record_output(self, rec: _Cmd, out: str, rnd: int, ran_by: str) -> str:
+        """`ran_by` "you": the model already sees `out` in the action result,
+        so a mostly-changed output gets one line. "harness": the new output is
+        all the model will see, so it is shown."""
         prev = rec.outputs[-1] if rec.outputs else None
         rec.last_round = rnd
         if prev is None:
@@ -251,13 +276,17 @@ class RunAssist:
             return f"[AUTO-DIFF] Output identical to the run in round {prev[0]}."
         rec.outputs.append((rnd, out))
         del rec.outputs[:-6]
-        parts = [f"[AUTO-DIFF] Output changed since round {prev[0]} "
-                 f"({n} lines differ; - = round {prev[0]}, + = now):"] + lines
+        if _mostly_changed(prev[1], out, n):
+            parts = [f"[AUTO-DIFF] Output differs from round {prev[0]} in most lines."]
+            if ran_by == "harness":
+                parts += ["New output:"] + _head(out, 30)
+        else:
+            parts = [f"[AUTO-DIFF] Output changed since round {prev[0]} "
+                     f"({n} lines differ; - = round {prev[0]}, + = now):"] + lines
         earlier = rec.outputs[:-2]
         if earlier:
-            parts.append(f"This command has now printed {len(rec.outputs)} different "
-                         "outputs. Before deciding which version of your code was "
-                         "right, compare them - the start of each earlier one:")
+            parts.append(f"{len(rec.outputs)} different outputs of this command so far; "
+                         "the start of each earlier one:")
             for r, text in earlier[-3:]:
                 parts.append(f"  round {r}:")
                 parts += ["    " + l for l in _head(text, 5)]
@@ -269,8 +298,9 @@ class RunAssist:
                     run: Optional[Callable] = None,
                     goal: str = "", max_rounds: int = 0,
                     minutes_used: float = 0.0, minutes_total: float = 0.0,
-                    checkpoint: bool = True) -> List[str]:
+                    progress: bool = True) -> List[str]:
         """Notes for the end of this round's tool feedback."""
+        self._round = max(self._round, rnd)
         notes: List[str] = []
         if run is not None and self.rerun:
             notes += self._auto_rerun(rnd, run)
@@ -280,8 +310,10 @@ class RunAssist:
                 notes.append(note)
         self._new_this_round = []
         notes += self._stall_notes(edited)
-        if checkpoint and self.checkpoint_every and rnd % self.checkpoint_every == 0:
-            notes.append(self._checkpoint(rnd, goal, max_rounds, minutes_used, minutes_total))
+        if progress and self.progress:
+            line = self._progress_line(rnd, max_rounds, minutes_used, minutes_total)
+            if line:
+                notes.append(line)
         return notes
 
     def _auto_rerun(self, rnd: int, run: Callable) -> List[str]:
@@ -344,32 +376,33 @@ class RunAssist:
         return notes
 
     def _stall_text(self, what: str, path: str) -> str:
-        text = (f"[STALL CHECK — automated] {what} Before the next change, write two "
-                "short lists: VERIFIED (facts real output showed you - name the "
-                "round) and ASSUMED (from memory or guesswork, never tested). Then "
-                "test the biggest assumption against something known to be right: "
-                "working code in this repo, an earlier output, a file whose content "
-                "you know. If an earlier output already looked right, find out what "
-                "changed since then instead of rewriting again.")
+        """Facts only: the count, what the command that uses the file printed
+        each time, and the repo's own code with the same names."""
+        parts = [f"[STALL CHECK] {what}"]
+        users = [r for r in self.cmds.values()
+                 if len(r.outputs) >= 2 and path in self._deps(r.text)]
+        if users:
+            rec = max(users, key=lambda r: r.last_round)
+            parts.append(f"`{getattr(rec.action, 'display', '')}` has printed "
+                         f"{len(rec.outputs)} different outputs; the start of each:")
+            for r, text in rec.outputs[-4:]:
+                parts.append(f"  round {r}:")
+                parts += ["    " + l for l in _head(text, 3)]
         ref = self._existing_code_note(path, why="stall")
-        return text + ("\n" + ref if ref else "")
-
-    def _checkpoint(self, rnd, goal, max_rounds, used, total) -> str:
-        budget = f"Round {rnd}" + (f" of {max_rounds}" if max_rounds else "")
-        if total:
-            budget += f" · {used:.0f} of {total:.0f} minutes used"
-        g = " ".join((goal or "").split())
-        g = (g[:400] + " ...") if len(g) > 400 else g
-        parts = [f"[CHECKPOINT — automated] {budget}."]
-        if g:
-            parts.append(f"The goal: {g}")
-        if self.dirty:
-            parts.append("Edited but not run since: " + ", ".join(
-                f"{self._rel(p)} (round {r})" for p, r in self.dirty.items()))
-        parts.append("Before your next action, state in one or two lines what is "
-                     "PROVEN so far (with the round that showed it) and the one "
-                     "step that gets you closest to finishing the goal.")
+        if ref:
+            parts.append(ref)
         return "\n".join(parts)
+
+    def _progress_line(self, rnd, max_rounds, used, total) -> str:
+        frac = max(rnd / max_rounds if max_rounds else 0.0, used / total if total else 0.0)
+        due = [m for m in self.PROGRESS_MARKS if frac >= m and m not in self._progress_fired]
+        if not due:
+            return ""
+        self._progress_fired.update(due)
+        line = f"[PROGRESS] Round {rnd}" + (f" of {max_rounds}" if max_rounds else "")
+        if total:
+            line += f" · {used:.0f} of {total:.0f} minutes used"
+        return line + "."
 
     # ── existing code in the repo ────────────────────────────────────────────
 
@@ -458,15 +491,18 @@ class RunAssist:
             if score < top * 0.4:
                 break
             a, b, words = self._best_window(text, rare)
-            show = ", ".join(sorted(words, key=lambda w: -rare[w])[:8])
-            lines.append(f"- {self._rel(ap)} lines {a}-{b} ({show})")
+            if not lines:     # the best match: its lines, so nothing has to be opened
+                rows = text.splitlines()
+                b = min(len(rows), b + 3)     # the lines that use the matched names
+                lines.append(f"{self._rel(ap)} lines {a}-{b}:")
+                lines += ["    " + r[:160] for r in rows[a - 1:b]]
+            else:
+                show = ", ".join(sorted(words, key=lambda w: -rare[w])[:6])
+                lines.append(f"also {self._rel(ap)} lines {a}-{b} ({show})")
         lead = (f"You just created {self._rel(path)}." if why == "created"
                 else f"For {self._rel(path)}:")
-        return ("[EXISTING CODE — automated] " + lead + " Code already in this repo "
-                "uses the same names. It is existing, working code - a safer "
-                "reference than memory for formats, offsets and constants:\n"
-                + "\n".join(lines)
-                + "\nRead those lines and reuse or compare before building on your own version.")
+        return ("[EXISTING CODE] " + lead + " For reference, working code already "
+                "in this repo that uses the same names:\n" + "\n".join(lines))
 
     @staticmethod
     def _best_window(text: str, rare: Dict[str, float], width: int = 12):
@@ -501,9 +537,10 @@ class RunAssist:
     def synopsis_note(self) -> str:
         """Measured facts for the compaction request."""
         parts = []
-        if self.dirty:
+        dirty = self._recent_dirty()
+        if dirty:
             parts.append("Edited but NOT run since (untested): " + ", ".join(
-                f"{self._rel(p)} (round {r})" for p, r in self.dirty.items())
+                f"{self._rel(p)} (round {r})" for p, r in dirty.items())
                 + ". Say so in the summary: those edits are unverified.")
         if parts:
             return "\n\nFacts measured by the harness - keep them: " + " ".join(parts)
@@ -513,12 +550,13 @@ class RunAssist:
         """Block put back after a compaction: the latest real outputs, so a
         conclusion drawn from an older output cannot outlive the output."""
         recent = sorted(self.cmds.values(), key=lambda r: -r.last_round)[:max_cmds]
-        if not recent and not self.dirty:
+        dirty = self._recent_dirty()
+        if not recent and not dirty:
             return ""
         lines = [self.PINNED_HEADER]
-        if self.dirty:
+        if dirty:
             lines.append("Edited but NOT run since: " + ", ".join(
-                f"{self._rel(p)} (round {r})" for p, r in self.dirty.items()))
+                f"{self._rel(p)} (round {r})" for p, r in dirty.items()))
         for rec in recent:
             r, text = rec.outputs[-1] if rec.outputs else (rec.last_round, "")
             lines.append(f"- `{getattr(rec.action, 'display', '')}` latest output (round {r}):")
