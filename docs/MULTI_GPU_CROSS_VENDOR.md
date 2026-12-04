@@ -60,6 +60,27 @@ llama-server -m model.gguf --device CUDA0,ROCm0 -ngl 99 -ts <cuda_frac>,<rocm_fr
 - **`-ot "<pattern>=CPU"`** keeps chosen tensors on the CPU — for MoE, pushing the big routed-expert
   tensors or a large embedding table to RAM is how you fit a model bigger than your combined VRAM. Pass
   **one** `-ot` with comma-separated patterns (repeated `-ot` flags: only the last is honored on recent builds).
+  We got bitten by this: with two `-ot` flags the experts rule was silently dropped, so the 12 GB card held
+  1.6 GB more than it had and Windows quietly spilled it into **shared system memory**. Nothing crashed;
+  decode just ran at 27 tok/s instead of 43, and it varied from load to load.
+
+### Check for silent VRAM spill (Windows)
+Windows doesn't fail when a GPU runs out of VRAM. It pages the excess into system RAM over PCIe, which is
+much slower. After loading, check each card's **shared** usage. More than ~0.3 GB means you're spilling:
+```
+(Get-Counter '\GPU Adapter Memory(*)\Shared Usage').CounterSamples | ? CookedValue -gt 200MB
+```
+Fix it by moving more tensors to RAM (`-ot`), rebalancing `-ts`, or lowering `-c`. Measured on 8 GB + 12 GB
+cards at 98K ctx:
+
+| Placement | 12 GB card shared | Decode |
+|---|---|---|
+| all experts on GPU | 1.64 GB | 27.6 tok/s |
+| experts of last 3 layers in RAM | 0.51 GB | 42.8 tok/s |
+| **experts of last 5 layers in RAM** | **0.08 GB** | **43.2 tok/s** |
+
+Moving a few experts to RAM costs little on a MoE (only 8 of 256 experts run per token), while spilling
+GPU buffers costs a lot.
 
 ## Bigger context for free-ish: asymmetric KV quant
 KV cache dominates memory at long context. **Keys are more sensitive to quantization than values**, so
@@ -81,7 +102,9 @@ i.e. noticeably more context at the same RAM, with full-precision keys.
 
 Always run the **noise baseline** (the same config loaded twice): if it isn't token-identical, a divergence
 between configs proves nothing. Here it was, so the q4-values shift is real but didn't change any answer.
-Our pick: **q8/q8 by default**, and q8/q4 when you need more context than q8/q8 fits.
+Our pick: **q8/q8 by default**, and q8/q4 when you need more context than q8/q8 fits. Check it actually
+fits, though (see the spill check below): on our 8 GB + 12 GB pair, q8/q4 at 128K still spilled and ran at
+26.6 tok/s, so 98K is our ceiling.
 [`start-qwen4.ps1`](qwen4-kvmix-build/start-qwen4.ps1) switches between them with `-KvValues q8|q4`.
 
 ## "My RAM shows 99% used!" — usually fine

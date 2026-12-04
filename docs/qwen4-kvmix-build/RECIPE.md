@@ -57,4 +57,5 @@ at the same speed. Default stays q8/q8; q8/q4 when you need more context.
   `C:\AI\llama-b12973-bench\dll-backup-2026-12-04`.
 - The "~10 GB host-RAM mirror" turned out to be memory-mapped, reclaimable weight pages (an EmptyWorkingSet
   trim moved them to standby with commit charge unchanged), not a duplicate. Nothing to fix.
-- Pass ONE `-ot` (comma-separated rules): recent builds keep only the last `-ot` and warn about it.
+- Pass ONE `-ot` (comma-separated rules): recent builds keep only the last `-ot` and warn about it. With two,
+  the experts-to-RAM rule was dropped and the 12 GB card spilled 1.6 GB into shared RAM (27 vs 43 t/s).
