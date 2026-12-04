@@ -43,9 +43,9 @@ services:
   # via the Docker network at http://searxng:8080.
   # No port conflict with web-gateway (which also uses 8080 in its container).
   searxng:
-    # Pinned by digest (the image running here on 2026-10-28) so an upstream
+    # Pinned by digest (the image running here on 2026-12-04) so an upstream
     # re-push can't change it. Bump: docker buildx imagetools inspect searxng/searxng:latest
-    image: searxng/searxng:latest@sha256:5ed0323b5f5f8701264ef65e239a2bd83cb57098f2b971fa30bf79c06eeae271
+    image: searxng/searxng:latest@sha256:86536739a79dcc0dfd2d5be129b241333ed0a3134cf393959957ab4f3b3c065d
     volumes:
       - ./web-gateway/searxng/settings.yml:/etc/searxng/settings.yml:ro
       - ./web-gateway/searxng/limiter.toml:/etc/searxng/limiter.toml:ro

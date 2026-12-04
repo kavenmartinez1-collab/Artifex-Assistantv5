@@ -80,7 +80,10 @@ engines:
 
 outgoing:
   # Connection pooling
-  request_timeout: 6.0
-  max_request_timeout: 15.0
+  # 2026-12-04: raised from 6.0/15.0 — a VPN egress adds round-trip latency and
+  # engines (esp. google's first-query consent handshake) were timing out at
+  # 6-10 s, then getting suspended. Warm requests are fast.
+  request_timeout: 15.0
+  max_request_timeout: 25.0
   pool_connections: 100
   pool_maxsize: 20
