@@ -468,6 +468,37 @@ class TestEnableThinking(unittest.TestCase):
         self.assertEqual(body["chat_template_kwargs"], {"reasoning_effort": "medium"})
         self.assertEqual("".join(toks), "<think>17*23 = 391.</think>391")
 
+    def test_reasoning_levels_map_to_what_the_template_accepts(self):
+        """Qwen4's template accepts only off/low/high/xhigh: "medium" (Artifex's
+        default) and "none" raise a template error, HTTP 500 on every request."""
+        from core.engine_llama_cpp import LlamaCppEngine
+        engine = LlamaCppEngine("test", {"path": "/fake/model.gguf", "reasoning_always": True,
+                                         "reasoning_levels": ["off", "low", "high", "xhigh"]})
+        engine._loaded = True
+        engine._base_url = "http://localhost:8081"
+        engine._is_server_healthy = lambda: True
+
+        def kwargs_for(**kwargs):
+            mock_resp = MagicMock()
+            mock_resp.__enter__ = MagicMock(return_value=mock_resp)
+            mock_resp.__exit__ = MagicMock(return_value=False)
+            mock_resp.__iter__ = MagicMock(return_value=iter([
+                b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n',
+                b'data: [DONE]\n']))
+            with patch("core.engine_llama_cpp.urllib.request.urlopen", return_value=mock_resp) as m:
+                engine.generate_streaming([{"role": "user", "content": "hi"}], max_tokens=10,
+                                          temperature=0.7, **kwargs)
+            return json.loads(m.call_args[0][0].data.decode())["chat_template_kwargs"]
+
+        self.assertEqual(kwargs_for(enable_thinking=False),
+                         {"enable_thinking": False, "reasoning_effort": "off"})
+        for asked, sent in (("medium", "high"), ("minimal", "low"), ("low", "low"),
+                            ("high", "high"), ("xhigh", "xhigh"), ("max", "xhigh")):
+            self.assertEqual(kwargs_for(enable_thinking=True, reasoning_effort=asked),
+                             {"reasoning_effort": sent}, asked)
+        # The default (no effort asked) is "medium" unless configured: sent as "high".
+        self.assertEqual(kwargs_for(enable_thinking=True), {"reasoning_effort": "high"})
+
     @patch("core.engine_llama_cpp.urllib.request.urlopen")
     def test_reasoning_content_wrapped_in_think_tags(self, mock_urlopen):
         """When llama-server emits reasoning_content, on_token receives <think> tags."""

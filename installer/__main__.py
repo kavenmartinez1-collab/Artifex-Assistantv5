@@ -55,7 +55,8 @@ def _describe(pl) -> str:
         m = item["model"]
         tag = " (default)" if len(pl["models"]) > 1 and i == 0 else ""
         lines += [f"Model:   {m['label']}{tag}",
-                  f"         {m['repo']} / {m['file']} ({m['size'] / (1 << 30):.1f} GB)",
+                  f"         {m['repo']} / {m['file']} ({recipes.model_bytes(m) / (1 << 30):.1f} GB"
+                  + (f" in {len(recipes.model_parts(m))} files)" if m.get("parts") else ")"),
                   f"License: {m['license']}"]
     lines += [f"Install: {pl['root']}",
               f"Download at most {pl['download_mb'] / 1024:.1f} GB "
@@ -188,6 +189,10 @@ def main(argv=None) -> int:
             s.add_argument("--force", action="store_true",
                            help="replace an existing config entry with the same id")
             s.add_argument("--yes", action="store_true", help="don't ask before downloading")
+            s.add_argument("--remove-replaced", action="store_true",
+                           help="when a profile swaps a model for a newer one, delete the old "
+                                "model's files without asking (otherwise you are asked; with "
+                                "--yes alone they are kept)")
             s.add_argument("--no-env", action="store_true",
                            help="skip the Python environment (backend and model only)")
             s.add_argument("--no-gui", action="store_true",
@@ -399,8 +404,8 @@ def _install(a) -> int:
         return 3
     if a.models_dir:
         # Models on another drive: that drive needs room for them.
-        models_mb = sum(i["model"]["size"] for i in pl["models"]
-                        if not os.path.isfile(i["model_path"])) >> 20
+        models_mb = sum(f["size"] for i in pl["models"] for f in recipes._item_files(i)
+                        if not os.path.isfile(f["path"])) >> 20
         free = _free_mb(pl["models_dir"])
         if models_mb and free and free < models_mb + 1024:
             print(f"\nNot enough space for the models in {pl['models_dir']}: about "
@@ -431,9 +436,49 @@ def _install(a) -> int:
     except OSError as e:
         print(_NETWORK.format(e=e))
         return 5
+    _swap_replaced(pl, catalog, a)
     ids = [item["model"]["id"] for item in pl["models"]]
     print("\n" + _done(ids, recipes.default_model_id(pl["config_path"])))
     return 0
+
+
+def _swap_replaced(pl, catalog, a) -> None:
+    """A profile that swaps a model for a newer one (gs76: Qwen3.6 -> Qwen4).
+
+    Runs only after the new model is installed and checked. The new model
+    becomes the one Artifex starts with; the old one is listed with its files
+    and size, and removed only on a yes typed here (or --remove-replaced).
+    --yes alone never deletes a model."""
+    prof = (catalog.get("profiles") or {}).get(pl.get("profile") or "") or {}
+    if not prof.get("replaces"):
+        return
+    if recipes.make_default(pl["config_path"], pl["model"]["id"]):
+        print(f"\nArtifex now starts with '{pl['model']['id']}'.")
+    for old in recipes.replaced_models(pl, catalog):
+        if old["files"]:
+            print(f"\n'{old['by']}' replaces '{old['id']}' in this profile. "
+                  f"Removing the old one frees {old['size'] / (1 << 30):.1f} GB by deleting:")
+            for f in old["files"]:
+                print(f"  {f}")
+            question = "Delete these files and the old model's entry? (this can't be undone)"
+        else:
+            print(f"\n'{old['by']}' replaces '{old['id']}' in this profile. The old model's file "
+                  "isn't the installer's pinned copy (or another entry uses it), so it is left "
+                  "on disk either way.")
+            question = f"Remove '{old['id']}' from Artifex's model list?"
+        if a.remove_replaced:
+            yes = True
+        elif a.yes:
+            yes = False
+            print("Kept (--yes never deletes a model; add --remove-replaced to do that).")
+        else:
+            yes = _ask(question)
+        if not yes:
+            if not a.yes:
+                print(f"Kept '{old['id']}'. You can still pick it in Artifex.")
+            continue
+        for line in recipes.retire_model(pl, old, delete_files=bool(old["files"])):
+            print(line)
 
 
 def run(argv=None) -> int:

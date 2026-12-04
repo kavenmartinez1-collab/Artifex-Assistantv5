@@ -75,14 +75,16 @@ def plan(root: str, catalog: dict, tailscale_forward: bool = False) -> dict:
     venv = os.path.join(root, "venv")
     if os.path.isfile(os.path.join(venv, recipes.INSTALLER_MARKER)):
         add(venv, "the Python environment the installer made")
-    pinned = {m["file"] for m in catalog.get("chat_models", [])}
+    # Every shard of a split model too; those sit in a subfolder (UD-IQ4_XS/...).
+    pinned = {p["file"] for m in catalog.get("chat_models", []) for p in recipes.model_parts(m)}
     vh = catalog.get("vision_helper") or {}
     pinned |= {vh[k]["file"] for k in ("model", "mmproj") if isinstance(vh.get(k), dict)}
     gguf = os.path.join(root, "models", "gguf")
     if os.path.isdir(gguf):
-        for n in sorted(os.listdir(gguf)):
-            if n in pinned:
-                add(os.path.join(gguf, n), "a pinned model file")
+        for rel in sorted(pinned):
+            path = os.path.join(gguf, *rel.split("/"))
+            if os.path.isfile(path):
+                add(path, "a pinned model file")
     for n in sorted(os.listdir(root)):
         if n in LAUNCHERS or any(fnmatch.fnmatch(n, p) for p in LAUNCHER_PATTERNS):
             add(os.path.join(root, n), "a launcher the installer wrote")

@@ -173,11 +173,40 @@ def path_warnings(root: str, models_dir: str = "", environ=None, long_paths=None
     return out
 
 
+def _llama_cpp_build(catalog: dict, profile_id: str = None) -> dict:
+    """The llama.cpp build a plan installs: the catalog's, or the one a
+    profile pins for itself (a newer build that one machine's models need,
+    without moving every other install onto it)."""
+    prof = (catalog.get("profiles") or {}).get(profile_id) if profile_id else None
+    return (prof or {}).get("llama_cpp") or catalog["llama_cpp"]
+
+
+def _build_number(tag: str) -> int:
+    m = re.fullmatch(r"b(\d+)", str(tag or ""))
+    return int(m.group(1)) if m else 0
+
+
+def model_parts(m: dict) -> list:
+    """Every file of a model: the one llama.cpp is pointed at (the first
+    shard of a split GGUF), then the rest. llama.cpp finds the other shards
+    by name next to the first, so all of them land in one folder."""
+    return [{"file": m["file"], "size": m["size"], "sha256": m["sha256"]}] + \
+        [dict(p) for p in m.get("parts") or []]
+
+
+def model_bytes(m: dict) -> int:
+    return sum(p["size"] for p in model_parts(m))
+
+
 def plan(p: dict, catalog: dict, root: str, model_id: str = None,
          variant: str = None, profile_id: str = None, models_dir: str = "") -> dict:
-    v, gpu, why = choose_variant(p, catalog)
+    if profile_id and not (catalog.get("profiles") or {}).get(profile_id):
+        raise ValueError(f"unknown profile {profile_id!r}; options: "
+                         + ", ".join(catalog.get("profiles") or {}))
+    lc = _llama_cpp_build(catalog, profile_id)
+    v, gpu, why = choose_variant(p, dict(catalog, llama_cpp=lc))
     if variant:
-        if variant not in catalog["llama_cpp"]["variants"]:
+        if variant not in lc["variants"]:
             raise ValueError(f"unknown backend variant {variant!r}")
         v, why = variant, "chosen by you"
     root = os.path.abspath(root)
@@ -186,10 +215,7 @@ def plan(p: dict, catalog: dict, root: str, model_id: str = None,
     if profile_id:
         if model_id:
             raise ValueError("pick a profile or a model, not both")
-        prof = (catalog.get("profiles") or {}).get(profile_id)
-        if not prof:
-            raise ValueError(f"unknown profile {profile_id!r}; options: "
-                             + ", ".join(catalog.get("profiles") or {}))
+        prof = catalog["profiles"][profile_id]
         # A profile entry may override the catalog's num_ctx / extra_flags
         # with ones measured for that hardware; everything pinned (repo,
         # revision, size, sha256) still comes from the catalog entry.
@@ -213,11 +239,19 @@ def plan(p: dict, catalog: dict, root: str, model_id: str = None,
                             f"model ({models[0]['label']}) may run slowly or not at all")
     for m in models:
         engine_settings(m)          # a bad catalog entry stops here, before any download
-    items = [{"model": m, "model_url": _HF.format(**m),
-              "model_path": os.path.join(models_dir, m["file"])}
-             for m in models]
+        need = _build_number(m.get("min_llama_cpp"))
+        if need and _build_number(lc["tag"]) < need:
+            raise ValueError(f"{m['label']} needs llama.cpp {m['min_llama_cpp']} or newer; this "
+                             f"install would get {lc['tag']}"
+                             + (" (install it with its machine profile)" if not profile_id else ""))
+    items = []
+    for m in models:
+        parts = [dict(part, url=_HF.format(**dict(m, file=part["file"])),
+                      path=os.path.join(models_dir, part["file"]))
+                 for part in model_parts(m)]
+        items.append({"model": m, "model_url": parts[0]["url"],
+                      "model_path": parts[0]["path"], "parts": parts[1:]})
     warnings += path_warnings(root, models_dir if models_dir != os.path.join(root, "models", "gguf") else "")
-    lc = catalog["llama_cpp"]
     files = [dict(f, url=lc["base_url"] + f["name"]) for f in lc["variants"][v]["files"]]
     server_dir = os.path.join(root, "runtime", "llama.cpp", f"{lc['tag']}-{v}")
     return {
@@ -232,7 +266,7 @@ def plan(p: dict, catalog: dict, root: str, model_id: str = None,
         "download_dir": os.path.join(root, "runtime", "downloads"),
         "config_path": os.path.join(root, "llama_cpp_config.json"),
         "download_mb": (sum(f["size"] for f in files)
-                        + sum(m["size"] for m in models)) // (1 << 20),
+                        + sum(model_bytes(m) for m in models)) // (1 << 20),
     }
 
 
@@ -285,10 +319,17 @@ def missing_mb(pl: dict) -> tuple:
     makes the estimate cautious.
     """
     zips = 0 if backend_complete(pl) else sum(f["size"] for f in pl["backend_files"])
-    models = sum(item["model"]["size"] for item in pl["models"]
-                 if not (os.path.isfile(item["model_path"])
-                         and os.path.getsize(item["model_path"]) == item["model"]["size"]))
+    models = sum(part["size"] for item in pl["models"] for part in _item_files(item)
+                 if not (os.path.isfile(part["path"])
+                         and os.path.getsize(part["path"]) == part["size"]))
     return (zips + models) >> 20, (2 * zips + models) >> 20
+
+
+def _item_files(item: dict) -> list:
+    """A planned model's files with where they go: the first shard, then the rest."""
+    m = item["model"]
+    return [{"file": m["file"], "size": m["size"], "sha256": m["sha256"],
+             "url": item["model_url"], "path": item["model_path"]}] + list(item.get("parts") or [])
 
 
 def preflight(pl: dict, env: bool = True) -> list:
@@ -321,6 +362,11 @@ def preflight(pl: dict, env: bool = True) -> list:
     return errors
 
 
+def _beside(first_shard: str, part: dict) -> str:
+    """Where a model's other shard sits: the folder of its first shard."""
+    return os.path.join(os.path.dirname(first_shard), os.path.basename(part["file"]))
+
+
 def find_existing(model: dict, search_dirs) -> str:
     """A file already on disk that IS the pinned model (size, then SHA-256)."""
     for d in search_dirs or []:
@@ -346,7 +392,7 @@ def find_existing(model: dict, search_dirs) -> str:
 # the two in step); anything else in "engine" is refused, so a catalog typo
 # can't silently write a setting the app never reads.
 ENGINE_KEYS = ("port", "health_timeout", "sampling", "reasoning_effort", "reasoning_always",
-               "native_tools", "coexists_with_orpheus")
+               "reasoning_levels", "native_tools", "coexists_with_orpheus")
 
 
 def engine_settings(m: dict) -> dict:
@@ -510,11 +556,106 @@ def installed_profile(root: str, catalog: dict) -> str:
     """
     models = _configured_models(os.path.join(os.path.abspath(root), "llama_cpp_config.json"))
     for pid, prof in (catalog.get("profiles") or {}).items():
-        entries = [models.get(e["id"]) for e in prof["models"]]
+        # A model the profile has since replaced still marks an install of it
+        # (a GS76 set up with Qwen3.6 is a gs76 install that hasn't updated yet).
+        before = {new: old for old, new in (prof.get("replaces") or {}).items()}
+        entries = [models.get(e["id"]) or models.get(before.get(e["id"], "")) for e in prof["models"]]
         if entries and all(isinstance(m, dict) and f"Profile: {pid}." in str(m.get("_comment"))
                            for m in entries):
             return pid
     return ""
+
+
+# ── a profile swapping one of its models for a newer one ─────────────────────
+
+def _norm(path: str) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def replaced_models(pl: dict, catalog: dict) -> list:
+    """Models this profile install supersedes that are still configured here.
+
+    One dict per old model: its id, the id that replaces it, and the files a
+    delete would remove with their total size. Files are offered for deletion
+    only when this installer wrote the entry, each one is exactly the pinned
+    file (name and size), and no other entry uses it; otherwise "files" is
+    empty and only the entry can go. Nothing is offered until the new model's
+    files are all on disk.
+    """
+    prof = (catalog.get("profiles") or {}).get(pl.get("profile") or "") or {}
+    models = _configured_models(pl["config_path"])
+    out = []
+    for old_id, new_id in (prof.get("replaces") or {}).items():
+        entry = models.get(old_id)
+        new = next((i for i in pl["models"] if i["model"]["id"] == new_id), None)
+        if not isinstance(entry, dict) or new is None or new_id not in models:
+            continue
+        if not all(os.path.isfile(f["path"]) and os.path.getsize(f["path"]) == f["size"]
+                   for f in _item_files(new)):
+            continue
+        files = []
+        try:
+            old = _catalog_model(catalog, old_id)
+        except ValueError:
+            old = None
+        path = str(entry.get("path", ""))
+        others = {_norm(m.get("path", "")) for mid, m in models.items()
+                  if mid != old_id and isinstance(m, dict) and m.get("path")}
+        if (old and str(entry.get("_comment", "")).startswith("Added by the Artifex installer")
+                and os.path.basename(path) == os.path.basename(old["file"])):
+            cand = [{"path": path if i == 0 else _beside(path, part), "size": part["size"]}
+                    for i, part in enumerate(model_parts(old))]
+            if all(os.path.isfile(c["path"]) and os.path.getsize(c["path"]) == c["size"]
+                   and _norm(c["path"]) not in others for c in cand):
+                files = [os.path.normpath(c["path"]) for c in cand]
+        out.append({"id": old_id, "by": new_id, "files": files,
+                    "size": sum(os.path.getsize(f) for f in files)})
+    return out
+
+
+def make_default(config_path: str, model_id: str) -> bool:
+    """Put `model_id` first in llama_cpp_config.json: the GUI and CLI start
+    with the first configured model. Returns whether anything changed."""
+    with open(config_path, encoding="utf-8-sig") as f:
+        cfg = json.load(f)
+    models = cfg.get("models") or {}
+    if model_id not in models or next(iter(models)) == model_id:
+        return False
+    cfg["models"] = {model_id: models[model_id],
+                     **{k: v for k, v in models.items() if k != model_id}}
+    _write_config_file(config_path, cfg)
+    return True
+
+
+def retire_model(pl: dict, old: dict, delete_files: bool) -> list:
+    """Take a replaced model out of llama_cpp_config.json (a dated backup is
+    kept) and, if asked, delete the files replaced_models() listed for it.
+    Returns what was done, one line each."""
+    path = pl["config_path"]
+    with open(path, encoding="utf-8-sig") as f:
+        cfg = json.load(f)
+    notes = []
+    if old["id"] in (cfg.get("models") or {}):
+        del cfg["models"][old["id"]]
+        _write_config_file(path, cfg)
+        notes.append(f"removed '{old['id']}' from {path}")
+    if delete_files:
+        for f in old["files"]:
+            os.remove(f)
+            notes.append(f"deleted {f}")
+    return notes
+
+
+def _write_config_file(path: str, cfg: dict) -> None:
+    backup = f"{path}.bak-installer-{datetime.datetime.now():%Y%m%d-%H%M%S}"
+    if os.path.exists(path) and not os.path.exists(backup):
+        import shutil
+        shutil.copyfile(path, backup)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, path)
 
 
 LOCKS = {name: os.path.join(HERE, f"requirements-{name}.txt")
@@ -789,15 +930,22 @@ def install_core(pl: dict, catalog: dict, reuse_dirs=None, force=False, log=prin
             os.remove(dest)
         _write_backend_stamp(pl)
     # 2. Models: reuse an identical file already on disk, else download it.
+    #    A split model (first shard + "parts") is reused only as a whole set
+    #    sitting together: llama.cpp looks for the other shards next to the first.
     for item in pl["models"]:
         m = item["model"]
         existing = find_existing(m, reuse_dirs)
+        if existing and not all(fetch.file_matches(_beside(existing, part), part["size"], part["sha256"])
+                                for part in item.get("parts") or []):
+            log(f"not reusing {existing}: the rest of its shards aren't next to it")
+            existing = ""
         if existing:
             log(f"reusing {existing} (identical to the pinned {m['file']})")
             item["model_path"] = existing
-        else:
-            log(f"downloading {m['file']} ({m['size'] // (1 << 20)} MB) from {m['repo']}")
-            fetch.download(item["model_url"], item["model_path"], m["size"], m["sha256"],
+            continue
+        for part in _item_files(item):
+            log(f"downloading {part['file']} ({part['size'] // (1 << 20)} MB) from {m['repo']}")
+            fetch.download(part["url"], part["path"], part["size"], part["sha256"],
                            hosts, progress=progress)
             log("  checksum OK")
     # 3. Smoke-test the (verified) server binary, then register the model.

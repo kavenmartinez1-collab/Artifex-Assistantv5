@@ -292,6 +292,55 @@ def gguf_total_bytes(model_path: str) -> int:
     return max(total, first)
 
 
+def cpu_override_patterns(extra_flags: Optional[list]) -> list:
+    """Regexes that -ot / --override-tensor pins to the CPU ("pattern=CPU",
+    comma-separated lists allowed). Patterns sent to a GPU are not returned."""
+    pats = []
+    flags = list(extra_flags or [])
+    for i, f in enumerate(flags):
+        if f in ("-ot", "--override-tensor") and i + 1 < len(flags):
+            for spec in str(flags[i + 1]).split(","):
+                pat, sep, buft = spec.rpartition("=")
+                if sep and pat and buft.strip().upper().startswith("CPU"):
+                    pats.append(pat)
+    return pats
+
+
+def cpu_override_bytes(model_path: str, extra_flags: Optional[list],
+                       skip=lambda name: False) -> int:
+    """Bytes of the weights that -ot ...=CPU keeps in system RAM, over every
+    shard of the model. `skip(name)` leaves out tensors already counted
+    (routed experts that --n-cpu-moe moved).
+
+    Qwen4's n-gram table (per_layer_token_embd, 11.5 GB in its own shard) is
+    read from disk with `-ot per_layer_token_embd=CPU`; counted as GPU weight
+    it made an 8 GB card look ~11 GB short."""
+    pats = []
+    for p in cpu_override_patterns(extra_flags):
+        try:
+            pats.append(re.compile(p))
+        except re.error:
+            continue
+    if not pats:
+        return 0
+    from core.gguf_meta import read_gguf
+    paths = [model_path]
+    m = _GGUF_SHARD.search(model_path)
+    if m:
+        n = int(m.group(2))
+        paths = [_GGUF_SHARD.sub(f"-{i:05d}-of-{n:05d}.gguf", model_path) for i in range(1, n + 1)]
+    total = 0
+    for path in paths:
+        try:
+            sizes = read_gguf(path).tensor_bytes
+        except Exception as e:  # noqa: BLE001 — a missing shard only loses precision
+            _log.debug("CPU overrides: no tensor table for %s (%s)", path, e)
+            continue
+        total += sum(b for name, b in sizes.items()
+                     if not skip(name) and any(p.search(name) for p in pats))
+    return total
+
+
 def mmproj_offload_mb(extra_flags: Optional[list]) -> float:
     """MB of a vision projector that llama-server will put on the GPU.
 
@@ -993,6 +1042,32 @@ class GPUPool:
                 model_weight_mb, adjusted_mb, moe_on_gpu_fraction,
             )
             model_weight_mb = adjusted_mb
+
+        # Tensors pinned to the CPU with -ot (expert layers placed by hand, an
+        # n-gram table read from disk) never reach the GPU.  Routed experts
+        # that --cpu-moe / --n-cpu-moe already moved are not subtracted twice.
+        if extra_flags and model_weight_mb > 0:
+            all_moe = moe_on_gpu_fraction == 0.0
+            n_moe = n_cpu_moe if 0.0 < moe_on_gpu_fraction < 1.0 else 0
+
+            def _already(name: str) -> bool:
+                parts = name.split(".")
+                if not (len(parts) > 2 and parts[0] == "blk" and parts[1].isdigit()
+                        and parts[2].endswith("_exps")):
+                    return False
+                return all_moe or int(parts[1]) < n_moe
+
+            try:
+                pinned = cpu_override_bytes(model_path, extra_flags, skip=_already)
+            except Exception as e:  # noqa: BLE001 — only loses precision
+                _log.debug("CPU overrides not counted for %s: %s", model_path, e)
+                pinned = 0
+            if pinned:
+                adjusted_mb = max(0.0, model_weight_mb
+                                  - pinned / (1024 * 1024) * MODEL_OVERHEAD_FACTOR)
+                _log.info("CPU tensor overrides: model_weight %.0f → %.0f MB",
+                          model_weight_mb, adjusted_mb)
+                model_weight_mb = adjusted_mb
 
         # Multi-GPU layer split: -ts / --tensor-split spreads layers across
         # devices, so only this device's share is resident here.  Without

@@ -53,6 +53,8 @@ class GGUFInfo:
     is_projector: bool = False           # a vision projector (mmproj), not a language model
     has_chat_template: bool = False
     tensor_types: dict = field(default_factory=dict)  # type name -> share of weight bytes
+    expert_bytes_by_layer: dict = field(default_factory=dict)  # MoE: layer -> routed-expert bytes
+    tensor_bytes: dict = field(default_factory=dict)  # tensor name -> bytes (approximate, by type)
     metadata: dict = field(default_factory=dict)      # scalar keys only (no arrays)
 
     @property
@@ -187,9 +189,11 @@ def read_gguf(path: str, tensors: bool = True) -> GGUFInfo:
 
         if tensors and n_tensors:
             bits = {}
+            experts = {}
+            sizes = {}
             try:
                 for _ in range(n_tensors):
-                    string()
+                    tname = string()
                     n_dims = u32()
                     n_el = 1
                     for _ in range(n_dims):
@@ -198,8 +202,18 @@ def read_gguf(path: str, tensors: bool = True) -> GGUFInfo:
                     u64()  # data offset
                     name, bpw = TENSOR_TYPES.get(t, (f"type{t}", 8.0))
                     bits[name] = bits.get(name, 0.0) + n_el * bpw
+                    sizes[tname] = int(n_el * bpw / 8)
+                    # Routed experts (blk.N.ffn_{up,gate,down}_exps): what
+                    # --n-cpu-moe N keeps in RAM for layers 0..N-1.
+                    parts = tname.split(".")
+                    if (len(parts) > 2 and parts[0] == "blk" and parts[1].isdigit()
+                            and parts[2].endswith("_exps")):
+                        layer = int(parts[1])
+                        experts[layer] = experts.get(layer, 0) + int(n_el * bpw / 8)
             except struct.error:
-                bits = {}
+                bits, experts, sizes = {}, {}, {}
+            info.expert_bytes_by_layer = experts
+            info.tensor_bytes = sizes
             total = sum(bits.values())
             if total:
                 info.tensor_types = {k: round(v / total, 3)

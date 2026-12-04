@@ -294,6 +294,12 @@ class LlamaCppEngine(BaseEngine):
         # effort, keep the server's reasoning parser on, and drop the
         # reasoning from the reply instead of letting it leak into content.
         self._reasoning_always = bool(model_config.get("reasoning_always"))
+        # Entry key "reasoning_levels": the efforts the chat template accepts,
+        # when it rejects others (Qwen4: off/low/high/xhigh; "medium" and
+        # "none" raise a template error = HTTP 500 on every request). A level
+        # it lacks goes to the nearest one up (medium -> high), and a
+        # thinking-off request on a reasoning_always entry asks for "off".
+        self._reasoning_levels = [str(x).lower() for x in model_config.get("reasoning_levels") or []]
         # Entry key "sampling": the sampler settings the model's release
         # recommends (e.g. Inkling 2: temp 1.0, top_k 50, top_p 1.0, min_p 0).
         # They override the caller's preset on every request, chat and agent
@@ -415,6 +421,23 @@ class LlamaCppEngine(BaseEngine):
             elif flag == "-ctv" and i + 1 < len(flags):
                 bpe_v = _KV_QUANT_BPE.get(flags[i + 1], 2.0)
         return bpe_k, bpe_v
+
+    _EFFORT_LADDER = ("minimal", "low", "medium", "high", "xhigh", "max")
+
+    def _accepted_effort(self, effort):
+        """`effort` as a level the template accepts (see reasoning_levels):
+        itself if listed, else the nearest listed level up, else the top one."""
+        levels = [lv for lv in self._reasoning_levels if lv not in ("off", "none")]
+        if not effort or not levels or effort in levels:
+            return effort
+        ladder = self._EFFORT_LADDER
+        rank = ladder.index(effort) if effort in ladder else ladder.index("medium")
+        up = [lv for lv in levels if lv in ladder and ladder.index(lv) >= rank]
+        return min(up, key=ladder.index) if up else max(
+            (lv for lv in levels if lv in ladder), key=ladder.index, default=levels[-1])
+
+    def _effort_off(self):
+        return "off" if "off" in self._reasoning_levels else "none"
 
     def _default_reasoning_effort(self):
         """Effort for thinking requests that don't set one, or None.
@@ -1418,7 +1441,7 @@ class LlamaCppEngine(BaseEngine):
             # leaking raw <think>...</think> into the response.
             if self._reasoning_always:
                 payload["chat_template_kwargs"] = {"enable_thinking": False,
-                                                   "reasoning_effort": "none"}
+                                                   "reasoning_effort": self._effort_off()}
             else:
                 payload["chat_template_kwargs"] = {"enable_thinking": False}
                 payload["reasoning_format"] = "none"
@@ -1429,7 +1452,8 @@ class LlamaCppEngine(BaseEngine):
             # per request with options.reasoning_effort; everyone else gets
             # the model's default rather than the template's.
             payload["chat_template_kwargs"] = {
-                "reasoning_effort": reasoning_effort or self._default_reasoning_effort(),
+                "reasoning_effort": self._accepted_effort(
+                    reasoning_effort or self._default_reasoning_effort()),
             }
         if max_tokens and max_tokens > 0:
             payload["max_tokens"] = max_tokens
