@@ -1,0 +1,84 @@
+# Running one llama.cpp server across an NVIDIA **and** an AMD GPU
+
+Most setups make you pick one vendor. But llama.cpp's backends are **loadable plugins**, so you can
+pool an NVIDIA (CUDA) card and an AMD (ROCm/HIP) card into a **single** `llama-server` and split one
+model across both — great for squeezing a big MoE onto two cheaper/older cards, or just using whatever
+you already own. This doc generalizes a working setup (a 5060 Ti + a 6700 XT running a 35B MoE); swap in
+your own GPU architectures.
+
+> A concrete, scripted worked example lives in [`docs/qwen4-kvmix-build/`](qwen4-kvmix-build/RECIPE.md).
+
+## The one idea that makes it work: `GGML_BACKEND_DL=ON`
+Build llama.cpp with **`-DGGML_BACKEND_DL=ON`**. That turns each GGML backend into a separate DLL/`.so`
+(`ggml-cuda`, `ggml-hip`, `ggml-cpu`, …) that `ggml-base` loads at runtime. Drop a CUDA-built
+`ggml-cuda.dll` **and** a HIP-built `ggml-hip.dll` next to one `llama-server` and it registers **both**
+devices. Without this flag a build links exactly one backend and you only ever see one vendor
+(`invalid device: CUDA0` is the classic symptom of a missing/forgotten plugin).
+
+## Build it (two backend builds, one set of DLLs)
+You compile each backend **separately** (they need different toolchains), then combine. Build **both from
+the exact same llama.cpp commit** — the plugin ABI must match `ggml-base`.
+
+1. **CUDA backend** (needs the CUDA toolkit + a host compiler, e.g. MSVC on Windows):
+   ```
+   cmake -S <llama.cpp> -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
+     -DGGML_CUDA=ON -DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON \
+     -DCMAKE_CUDA_ARCHITECTURES=<your sm, e.g. 86 for a 3060, 120 for a 50-series>
+   ninja -C build-cuda ggml-cuda
+   ```
+2. **HIP/ROCm backend** (needs ROCm + its clang):
+   ```
+   cmake -S <llama.cpp> -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
+     -DGGML_HIP=ON -DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON \
+     -DGPU_TARGETS=<your gfx, e.g. gfx1030 for RX 6800, gfx1031 for RX 6700 XT> \
+     -DCMAKE_C_COMPILER=<rocm clang> -DCMAKE_CXX_COMPILER=<rocm clang++>
+   ninja -C build-hip llama-server     # builds ggml-base/cpu/hip + the server
+   ```
+3. **Assemble one folder**: the HIP build's `llama-server` + `ggml-base`/`ggml-cpu`/`ggml-hip`, plus the
+   CUDA build's `ggml-cuda`, plus each vendor's **runtime** libraries (CUDA `cudart`/`cublas`/`cublasLt`
+   of the version you built against; ROCm `amdhip64`/`amd_comgr`). Keep the CUDA runtime DLL **version**
+   matching your toolkit (e.g. build with CUDA 12.x → ship `cudart64_12.dll`).
+
+### Gotchas we hit (so you don't)
+- **`nvml.h` missing** on newer llama.cpp + a trimmed CUDA install: it's only used for GPU brand detection,
+  resolved at runtime via `dlopen`. A ~40-line stub header (see `docs/qwen4-kvmix-build/nvml-stub-nvml.h`)
+  on the include path is enough; the real `nvml.dll` from the driver does the work.
+- **`mt.exe` not found** at link time (Windows): put the Windows SDK bin
+  (`...\Windows Kits\10\bin\<ver>\x64`) on `PATH`.
+- **Mismatched commits** between the two backend DLLs and `ggml-base` → load failures. Build all three
+  from one checkout.
+- **`f8_e4m3` rejected** in `GGML_CUDA_FA_QUANTS` on some trees — drop it; it's optional.
+
+## Run it
+```
+llama-server -m model.gguf --device CUDA0,ROCm0 -ngl 99 -ts <cuda_frac>,<rocm_frac> \
+  -ot "<regex>=CPU" -fa on ...
+```
+- `--device CUDA0,ROCm0` selects both. `--list-devices` should show both before you load a model.
+- **`-ts A,B`** splits the model by those weights (e.g. `-ts 13,27` ≈ put ~⅓ on the smaller card, ⅔ on the
+  bigger). Tune so neither card OOMs; watch each card's VRAM and nudge the ratio.
+- **`-ot "<pattern>=CPU"`** keeps chosen tensors on the CPU — for MoE, pushing the big routed-expert
+  tensors or a large embedding table to RAM is how you fit a model bigger than your combined VRAM. Pass
+  **one** `-ot` with comma-separated patterns (repeated `-ot` flags: only the last is honored on recent builds).
+
+## Bigger context for free-ish: asymmetric KV quant
+KV cache dominates memory at long context. **Keys are more sensitive to quantization than values**, so
+quantize values harder and keep keys at 8-bit: `-ctk q8_0 -ctv q4_0` (requires flash attention `-fa on`).
+It needs the kernel compiled in — add the pair to the build:
+`-DGGML_CUDA_FA_QUANTS="q4_0-q4_0;q8_0-q8_0;q8_0-q4_0;f16-f16;bf16-bf16"`. Rough effect: ~25% smaller KV,
+i.e. noticeably more context at the same RAM, with full-precision keys.
+
+## "My RAM shows 99% used!" — usually fine
+With a model loaded, Task Manager / `free` can look maxed. On Windows we confirmed that a large chunk is
+**memory-mapped, reclaimable** weight pages, not pinned: trimming the working set moved ~18 GB straight to
+the reclaimable standby list (commit charge stayed low), and the model kept running. The number that
+actually predicts thrashing is **commit charge**, not "in use". So the OS will hand that RAM to another app
+(a game, a 3D tool) on demand — the model just re-reads a few pages from disk. Don't panic at the percentage.
+
+## Older / smaller cards
+- Set `CMAKE_CUDA_ARCHITECTURES` / `GPU_TARGETS` to **your** arch (older cards need their specific `sm_`/`gfx`).
+- If combined VRAM is still short, use a **smaller quant** (IQ3/Q2_K) and lean harder on `-ot …=CPU`.
+- Single-vendor works too — the same `GGML_BACKEND_DL` build runs fine on just one card; the cross-vendor
+  part is purely additive.
+
+*Not legal/warranty advice; cross-vendor single-process is unofficial. It works, but you own the build.*

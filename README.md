@@ -230,6 +230,12 @@ https://github.com/user-attachments/assets/91074fb1-1a53-48df-a627-071f3af519f0
 
 The transformers engine includes a **dynamic VRAM budget planner** that analyzes each model's weight map at load time and automatically selects which layer groups (SSM, lm_head, embeddings) can stay at BF16 vs must be NF4 to fit on your GPU. No manual configuration needed.
 
+### Mixing GPUs from different vendors (NVIDIA + AMD)
+
+You can pool an **NVIDIA (CUDA)** card and an **AMD (ROCm)** card into a *single* `llama.cpp` server and split one model across both — handy for running a large MoE on two cheaper/older cards, or just using whatever you already own. The trick is building llama.cpp with `GGML_BACKEND_DL=ON` so both backend plugins load side by side.
+
+**→ [docs/MULTI_GPU_CROSS_VENDOR.md](docs/MULTI_GPU_CROSS_VENDOR.md)** — full build + runtime guide: the backend-plugin build, the gotchas (nvml stub, `mt.exe`, matching runtimes, ABI), tensor-split tuning, `-ot` CPU offload for MoE, asymmetric KV quant (`q8_0` keys / `q4_0` values) for more context, tips for older/smaller cards, and why a "99% RAM" reading is usually harmless (reclaimable mmap). A scripted worked example (a 50-series NVIDIA + an RDNA2 AMD card running a 35B MoE) is in [docs/qwen4-kvmix-build/](docs/qwen4-kvmix-build/RECIPE.md).
+
 ---
 
 ## Prerequisites
