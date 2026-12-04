@@ -71,6 +71,8 @@ def test_msys_drive_path_maps_to_windows_drive():
     assert _path_candidates("cd /c/Users/me/x && ls") == ["C:/Users/me/x"]
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Git Bash /c/... paths map to Windows drives; "
+                    "a Linux temp dir has no drive letter")
 def test_msys_path_inside_root_allowed_outside_blocked(monkeypatch):
     root = tempfile.mkdtemp()
     monkeypatch.setenv("ARTIFEX_SANDBOX_ROOTS", root)
