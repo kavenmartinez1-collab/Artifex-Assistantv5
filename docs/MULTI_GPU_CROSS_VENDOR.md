@@ -75,6 +75,21 @@ the reclaimable standby list (commit charge stayed low), and the model kept runn
 actually predicts thrashing is **commit charge**, not "in use". So the OS will hand that RAM to another app
 (a game, a 3D tool) on demand — the model just re-reads a few pages from disk. Don't panic at the percentage.
 
+## Faster agentic coding: `ngram-mod` speculation
+Coding agents re-emit text that's already in the context all the time (rewriting a file, quoting code back).
+`--spec-type ngram-mod --spec-ngram-mod-n-max 128` drafts tokens by matching n-grams from the context, and the
+model verifies each draft in one batch. You don't need a draft model. Measured on a 35B-A3B MoE split across both
+GPUs (98K ctx, temperature 1.0):
+
+| Spec mode | Fresh prose | Rewriting a code file |
+|---|---|---|
+| none | 41.3 tok/s | 42.1 tok/s |
+| **`ngram-mod`** | **41.5 tok/s** | **133 tok/s** (83% of drafts accepted) |
+| `draft-mtp,ngram-mod` | 42.5 tok/s | 81 tok/s |
+
+`ngram-mod` costs nothing on new text and gives about 3× on repeated text. Adding the model's MTP head made rewrites
+*slower* here, so `ngram-mod` alone is the pick.
+
 ## Older / smaller cards
 - Set `CMAKE_CUDA_ARCHITECTURES` / `GPU_TARGETS` to **your** arch (older cards need their specific `sm_`/`gfx`).
 - If combined VRAM is still short, use a **smaller quant** (IQ3/Q2_K) and lean harder on `-ot …=CPU`.

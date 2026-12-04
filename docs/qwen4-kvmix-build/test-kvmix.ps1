@@ -6,5 +6,7 @@ $a=@('-m',$model,'--host','127.0.0.1','--port','8099','--device','CUDA0,ROCm0','
   '-ts','13,27','-ot','blk\.(3[5-9])\.ffn_.*_exps.*=CPU','-ot','per_layer_token_embd=CPU',
   '--load-mode','mmap','--lazy-mode','on','--no-repack','--no-mmproj',
   '-fa','on','-c','8192','-ctk','q8_0','-ctv','q4_0','-np','1','-ub','512',
-  '--jinja','--reasoning-format','deepseek','--metrics','-lv','3')
+  '--jinja','--reasoning-format','deepseek','--metrics','-lv','3',
+  # ngram-mod speculation: ~3x decode when the model re-emits text already in context (code rewrites)
+  '--spec-type','ngram-mod','--spec-ngram-mod-n-max','128')
 & "$run\llama-server.exe" @a
