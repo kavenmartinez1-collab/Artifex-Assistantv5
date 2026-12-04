@@ -1,0 +1,10 @@
+$run='C:\AI\llama-kvmix-run'
+$rocmsdk='C:\AI\flash-next-test\Strata\.rocm-win\Lib\site-packages'
+$env:PATH="$rocmsdk\_rocm_sdk_core\bin;$rocmsdk\_rocm_sdk_libraries\bin;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin;$run;$env:PATH"
+$model='C:\AI\models\qwen4-35b-a3b\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf'
+$a=@('-m',$model,'--host','127.0.0.1','--port','8099','--device','CUDA0,ROCm0','-ngl','99','-fit','off',
+  '-ts','13,27','-ot','blk\.(3[5-9])\.ffn_.*_exps.*=CPU','-ot','per_layer_token_embd=CPU',
+  '--load-mode','mmap','--lazy-mode','on','--no-repack','--no-mmproj',
+  '-fa','on','-c','8192','-ctk','q8_0','-ctv','q4_0','-np','1','-ub','512',
+  '--jinja','--reasoning-format','deepseek','--metrics','-lv','3')
+& "$run\llama-server.exe" @a
