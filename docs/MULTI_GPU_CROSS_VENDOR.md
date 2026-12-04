@@ -120,6 +120,22 @@ the reclaimable standby list (commit charge stayed low), and the model kept runn
 actually predicts thrashing is **commit charge**, not "in use". So the OS will hand that RAM to another app
 (a game, a 3D tool) on demand — the model just re-reads a few pages from disk. Don't panic at the percentage.
 
+## Images (vision projector) on a split setup
+For a model that reads images, llama.cpp loads a separate **vision projector** (`--mmproj mmproj-F16.gguf`).
+Two things to know on a mixed pair:
+- A GPU projector always goes on the **first** device in `--device`, not wherever there's room. Our first card
+  is the 8 GB one, which was already full, so the projector (0.84 GB) spilled 1.2 GB into shared RAM. Shrinking
+  the KV cache (q4 values) didn't help, because the space it freed was on the *other* card.
+- **`--no-mmproj-offload`** keeps the projector on the CPU. On a 35B-A3B MoE that cost nothing noticeable:
+
+| Projector | Spill | Text decode | New screenshot (771 tokens) |
+|---|---|---|---|
+| on first GPU | 1.2 GB | 38.4 tok/s | 12.2 s |
+| **on CPU** | **none** | **40-44 tok/s** | **11.3 s** |
+
+Repeat images are cached (1-2 s). Both read a test screenshot exactly. `start-qwen4.ps1 -Mmproj <file>` does
+this (CPU by default).
+
 ## Faster agentic coding: `ngram-mod` speculation
 Coding agents re-emit text that's already in the context all the time (rewriting a file, quoting code back).
 `--spec-type ngram-mod --spec-ngram-mod-n-max 128` drafts tokens by matching n-grams from the context, and the

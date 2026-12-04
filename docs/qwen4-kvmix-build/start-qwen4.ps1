@@ -15,6 +15,12 @@
 #   11.85 GB, so headroom is thin). Check for spill on your cards, see the doc.
 #
 # Also on: ngram-mod speculation (~3x decode when the model re-emits text already in context).
+#
+# Images: Qwen4-35B-A3B reads images (and video). Download the vision projector (mmproj-F16.gguf, 0.84 GB, from
+# the same GGUF repo) and pass -Mmproj <file>. -MmprojOn cpu (default) keeps it in RAM: llama.cpp puts a GPU
+# projector on the FIRST GPU, and on our 8 GB card that spilled 1.2 GB into shared RAM. On the CPU: no spill,
+# ~11 s for a new 1024-wide screenshot (771 tokens), 1-2 s for a repeat, text speed unchanged. Use -MmprojOn gpu
+# only if your first GPU has ~1 GB free.
 param(
     [int]$Context = 98304,
     [int]$Port = 8095,
@@ -23,8 +29,15 @@ param(
     [Parameter(Mandatory)][string]$StockBuild,    # folder with llama-server.exe + ggml-cuda/ggml-hip DLLs
     [string]$AsymBuild = '',                      # same, built with the q8_0-q4_0 kernel (needed for -KvValues q4)
     [Parameter(Mandatory)][string]$RocmBin,       # folder(s) with amdhip64 / amd_comgr DLLs, ';'-separated
-    [string]$CudaBin = ''                         # CUDA runtime bin, if not already on PATH
+    [string]$CudaBin = '',                        # CUDA runtime bin, if not already on PATH
+    [string]$Mmproj = '',                         # vision projector (mmproj-F16.gguf); empty = text only
+    [ValidateSet('cpu', 'gpu')][string]$MmprojOn = 'cpu'
 )
+$mm = @('--no-mmproj')
+if ($Mmproj) {
+    $mm = @('--mmproj', $Mmproj)
+    if ($MmprojOn -eq 'cpu') { $mm += '--no-mmproj-offload' }
+}
 $build = if ($KvValues -eq 'q4') { $AsymBuild } else { $StockBuild }
 if (-not $build) { throw "-KvValues q4 needs -AsymBuild (a build with the q8_0-q4_0 flash-attention kernel)" }
 $env:PATH = ((@($RocmBin, $CudaBin, $build) | Where-Object { $_ }) -join ';') + ";$env:PATH"
@@ -38,7 +51,7 @@ $srvArgs = @('-m', $Model, '--host', '127.0.0.1', '--port', "$Port", '--device',
           # llama-server keeps only the LAST -ot. With two -ot flags the experts rule was silently dropped and
           # the 12 GB card spilled 1.6 GB into shared system RAM (27 t/s); with it: no spill, 43 t/s at 98K.
           '-ts', '13,27', '-ot', "per_layer_token_embd=CPU,$experts",
-          '--load-mode', 'mmap', '--lazy-mode', 'on', '--no-repack', '--no-mmproj',
+          '--load-mode', 'mmap', '--lazy-mode', 'on', '--no-repack') + $mm + @(
           '-fa', 'on', '-c', "$Context", '-ctk', 'q8_0', '-ctv', $ctv, '-np', '1', '-ub', '512',
           '--jinja', '--reasoning-format', 'deepseek', '--metrics',
           '--spec-type', 'ngram-mod', '--spec-ngram-mod-n-max', '128')
