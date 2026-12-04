@@ -9,9 +9,10 @@
 #   * q8/q4 reworded every answer (diverged within 0-16 tokens) but all 5 answers stayed correct,
 #     including a needle planted in 40K tokens of source code.
 #   * Speed: about the same (+5% short decode, -2% decode at 40K, +5-16% prompt processing).
-#   * KV is ~25% smaller, but on 8 GB + 12 GB cards 128K q4 still spilled (the 8 GB card went 0.36 GB into
-#     shared RAM, 26.6 t/s), so 98K is the sweet spot here. Bigger cards: check shared usage, see the doc.
-#   Recommendation: keep q8 as the default; switch to q4 only when you need the extra context AND it fits.
+#   * KV is ~25% smaller: 128K fits with q4 values once layer 0's experts also go to RAM (done automatically
+#     below for -Context above 98304). Filled to 120K: no spill, 519 t/s prompt, 23.6 t/s decode, needle correct.
+#   Recommendation: q8 at 98K as the default; q4 at 128K for very long jobs (the 12 GB card ends near
+#   11.85 GB, so headroom is thin). Check for spill on your cards, see the doc.
 #
 # Also on: ngram-mod speculation (~3x decode when the model re-emits text already in context).
 param(
@@ -28,12 +29,15 @@ $build = if ($KvValues -eq 'q4') { $AsymBuild } else { $StockBuild }
 if (-not $build) { throw "-KvValues q4 needs -AsymBuild (a build with the q8_0-q4_0 flash-attention kernel)" }
 $env:PATH = ((@($RocmBin, $CudaBin, $build) | Where-Object { $_ }) -join ';') + ";$env:PATH"
 $ctv = if ($KvValues -eq 'q4') { 'q4_0' } else { 'q8_0' }
+# Above 98K the bigger KV + compute buffers overflow the 8 GB card, so layer 0's experts (an 8 GB-card layer
+# with -ts 13,27) also go to RAM.
+$experts = if ($Context -gt 98304) { 'blk\.(0|3[5-9])\.ffn_.*_exps.*=CPU' } else { 'blk\.(3[5-9])\.ffn_.*_exps.*=CPU' }
 $srvArgs = @('-m', $Model, '--host', '127.0.0.1', '--port', "$Port", '--device', 'CUDA0,ROCm0', '-ngl', '99', '-fit', 'off',
           # Split tuned for 8 GB + 12 GB cards (re-tune -ts and the layer range for yours). RAM gets the n-gram
           # table (read from disk on demand) and the routed experts of the last 5 layers. ONE comma-joined -ot:
           # llama-server keeps only the LAST -ot. With two -ot flags the experts rule was silently dropped and
           # the 12 GB card spilled 1.6 GB into shared system RAM (27 t/s); with it: no spill, 43 t/s at 98K.
-          '-ts', '13,27', '-ot', 'per_layer_token_embd=CPU,blk\.(3[5-9])\.ffn_.*_exps.*=CPU',
+          '-ts', '13,27', '-ot', "per_layer_token_embd=CPU,$experts",
           '--load-mode', 'mmap', '--lazy-mode', 'on', '--no-repack', '--no-mmproj',
           '-fa', 'on', '-c', "$Context", '-ctk', 'q8_0', '-ctv', $ctv, '-np', '1', '-ub', '512',
           '--jinja', '--reasoning-format', 'deepseek', '--metrics',

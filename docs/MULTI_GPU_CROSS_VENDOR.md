@@ -102,9 +102,15 @@ i.e. noticeably more context at the same RAM, with full-precision keys.
 
 Always run the **noise baseline** (the same config loaded twice): if it isn't token-identical, a divergence
 between configs proves nothing. Here it was, so the q4-values shift is real but didn't change any answer.
-Our pick: **q8/q8 by default**, and q8/q4 when you need more context than q8/q8 fits. Check it actually
-fits, though (see the spill check below): on our 8 GB + 12 GB pair, q8/q4 at 128K still spilled and ran at
-26.6 tok/s, so 98K is our ceiling.
+Our pick: **q8/q8 at 98K by default**, and q8/q4 at 128K for very long jobs. Check it actually fits,
+though (see the spill check below). On our 8 GB + 12 GB pair, 128K at first spilled 0.36 GB on the 8 GB card
+(26.6 tok/s). Sending one more layer's experts (layer 0, which sits on that card) to RAM fixed it:
+
+| q8 keys / q4 values, 128K ctx | 8 GB card | 12 GB card | Decode |
+|---|---|---|---|
+| experts of last 5 layers in RAM | spills 0.36 GB | ok | 26.6 tok/s |
+| **+ layer 0's experts in RAM** | **ok** | **ok** | **40.4 tok/s** |
+| same, filled to 120K tokens | ok | ok (ends near 11.85 GB) | 23.6 tok/s, 519 tok/s prompt, needle correct |
 [`start-qwen4.ps1`](qwen4-kvmix-build/start-qwen4.ps1) switches between them with `-KvValues q8|q4`.
 
 ## "My RAM shows 99% used!" — usually fine
