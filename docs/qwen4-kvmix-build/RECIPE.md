@@ -42,11 +42,19 @@ Worktree used: `git worktree add --detach C:\AI\llama-src-qwen4-latest origin/ma
 2. CUDA: `cuda-configure2.bat` then `cuda-build2.bat` (sets INCLUDE=C:\AI\nvml-stub; ninja ggml-cuda).
 3. Assemble runtime `C:\AI\llama-kvmix-run`: all of `llama-kvmix-hip2\bin\*` + `llama-kvmix-cuda2\bin\ggml-cuda.dll`
    + ROCm runtime (`amdhip64_7.dll`,`amd_comgr.dll`,`rocm_kpack.dll`) + CUDA 12.8 runtime dlls.
-4. Launch: `test-kvmix.ps1` (`--device CUDA0,ROCm0 -ts 13,27 -ctk q8_0 -ctv q4_0 ...`).
+4. Launch: `test-kvmix.ps1` (`--device CUDA0,ROCm0 -ts 13,27 -ctk q8_0 -ctv q4_0 ...`), or
+   `start-qwen4.ps1 -KvValues q4 -AsymBuild <this runtime> ...` (it switches between q8/q8 and q8/q4).
 
-## Status / open
+## Quality check (done 2026-12-04)
+`kv-quality-check/`: `kv_probe.py` runs 5 greedy prompts (math, code, facts, a needle in 40K tokens of
+source, a 40K summary) and saves top-10 probs; `kv_compare.py A.json B.json` reports where outputs diverge,
+mean KL, needle answers and speed. Run the same config twice first (noise baseline). Results are in
+`../MULTI_GPU_CROSS_VENDOR.md`: q8/q8 loads are token-identical; q8/q4 rewords but kept 5/5 answers correct,
+at the same speed. Default stays q8/q8; q8/q4 when you need more context.
+
+## Status
 - WORKING runtime: `C:\AI\llama-kvmix-run`. Original b12973 DLLs backed up at
   `C:\AI\llama-b12973-bench\dll-backup-2026-12-04`.
-- This is NEWER llama.cpp than the original b12973 — sanity-check tokenization/quality vs original before daily use.
-- SEPARATE open item: the ~10 GB cross-vendor host-RAM "mirror" (dual-GPU holds ~21.5 GB CPU vs ~11 GB
-  legit). Check whether this fresh latest-master build still mirrors.
+- The "~10 GB host-RAM mirror" turned out to be memory-mapped, reclaimable weight pages (an EmptyWorkingSet
+  trim moved them to standby with commit charge unchanged), not a duplicate. Nothing to fix.
+- Pass ONE `-ot` (comma-separated rules): recent builds keep only the last `-ot` and warn about it.

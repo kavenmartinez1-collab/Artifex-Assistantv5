@@ -68,6 +68,22 @@ It needs the kernel compiled in — add the pair to the build:
 `-DGGML_CUDA_FA_QUANTS="q4_0-q4_0;q8_0-q8_0;q8_0-q4_0;f16-f16;bf16-bf16"`. Rough effect: ~25% smaller KV,
 i.e. noticeably more context at the same RAM, with full-precision keys.
 
+**Is it worth it? Measured** (35B-A3B MoE, 98K ctx, greedy; scripts in
+[`docs/qwen4-kvmix-build/kv-quality-check/`](qwen4-kvmix-build/kv-quality-check/)):
+
+| | q8 keys / q8 values | q8 keys / q4 values |
+|---|---|---|
+| Two separate loads, same config | token-identical on every prompt | — |
+| Output vs q8/q8 | (reference) | reworded within 0-16 tokens |
+| Answers (math, code, facts, needle in 40K of code, 40K summary) | 5/5 correct | 5/5 correct |
+| Decode, short / at 40K ctx | 36.5 / 32 tok/s | 38.4 / 31 tok/s |
+| Prompt processing at 40K | 689-762 tok/s | 799-801 tok/s |
+
+Always run the **noise baseline** (the same config loaded twice): if it isn't token-identical, a divergence
+between configs proves nothing. Here it was, so the q4-values shift is real but didn't change any answer.
+Our pick: **q8/q8 by default**, and q8/q4 when you need more context than q8/q8 fits.
+[`start-qwen4.ps1`](qwen4-kvmix-build/start-qwen4.ps1) switches between them with `-KvValues q8|q4`.
+
 ## "My RAM shows 99% used!" — usually fine
 With a model loaded, Task Manager / `free` can look maxed. On Windows we confirmed that a large chunk is
 **memory-mapped, reclaimable** weight pages, not pinned: trimming the working set moved ~18 GB straight to
