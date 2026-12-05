@@ -118,7 +118,6 @@ class RunAssist:
     MAX_RERUNS_PER_ROUND = 1
     STALL_EDITS = (6, 12)
     FAMILY_SIZES = (3, 5)
-    PROGRESS_MARKS = (0.5, 0.75)
     UNTESTED_WINDOW = 10      # rounds: an older untested edit was dropped, not pending
 
     def __init__(self, cwd: Optional[str] = None, *, progress: bool = True,
@@ -127,7 +126,6 @@ class RunAssist:
         self.progress = progress
         self.rerun = rerun
         self._round = 0
-        self._progress_fired: set = set()
         self.cmds: Dict[str, _Cmd] = {}
         self.dirty: Dict[str, int] = {}          # abs path -> round edited, not run since
         self.edits: Dict[str, List[int]] = {}    # abs path -> rounds edited
@@ -394,15 +392,26 @@ class RunAssist:
         return "\n".join(parts)
 
     def _progress_line(self, rnd, max_rounds, used, total) -> str:
-        frac = max(rnd / max_rounds if max_rounds else 0.0, used / total if total else 0.0)
-        due = [m for m in self.PROGRESS_MARKS if frac >= m and m not in self._progress_fired]
-        if not due:
+        """Every round: where the run stands against its limits.
+
+        It used to fire only at 1/2 and 3/4 of the budget, so the last note
+        came 15 rounds before the end of a 60-round run and the model never
+        saw the deadline coming (2026-12-05, Qwen4 v47p). Minutes are shown
+        only when time is the tighter limit: "11 of 180 minutes used" next to
+        "Round 45 of 60" read as plenty of time left."""
+        round_frac = rnd / max_rounds if max_rounds else 0.0
+        time_frac = used / total if total else 0.0
+        if not max_rounds and not total:
             return ""
-        self._progress_fired.update(due)
-        line = f"[PROGRESS] Round {rnd}" + (f" of {max_rounds}" if max_rounds else "")
-        if total:
-            line += f" · {used:.0f} of {total:.0f} minutes used"
-        return line + "."
+        parts = []
+        if max_rounds:
+            left = max(max_rounds - rnd, 0)
+            parts.append(f"Round {rnd} of {max_rounds}: "
+                         + ("this was the last round" if left == 0 else
+                            f"{left} round{'s' if left != 1 else ''} left"))
+        if total and time_frac >= round_frac:
+            parts.append(f"{used:.0f} of {total:.0f} minutes used")
+        return "[PROGRESS] " + " · ".join(parts) + "."
 
     # ── existing code in the repo ────────────────────────────────────────────
 

@@ -294,6 +294,21 @@ def test_newest_huge_message_leaves_room_for_the_turns_before_it():
     assert _count_tokens([kept[1]]) <= 5100
 
 
+def test_system_prompt_states_the_round_limit():
+    seen = []
+
+    class Eng(ReportingEngine):
+        def generate_streaming(self, messages, max_tokens=0, **kw):
+            seen.append(messages[0]["content"])
+            return super().generate_streaming(messages, max_tokens=max_tokens, **kw)
+
+    cfg = RunConfig(autonomy=AutonomyLevel.FULL_AUTO, max_rounds=60, wall_clock_s=10800)
+    AgentRunner(Eng(1.0), build_system_prompt=lambda: "sys", config=cfg).run("Hi", [])
+    assert "stops after 60 rounds" in seen[0] and "180 minutes" in seen[0]
+    cfg = RunConfig(autonomy=AutonomyLevel.FULL_AUTO, max_rounds=60, interactive=True)
+    assert AgentRunner(Eng(1.0), build_system_prompt=lambda: "sys", config=cfg)._limits_note() == ""
+
+
 def test_small_history_kept_whole():
     msgs = [{"role": "user", "content": "a" * 400}, {"role": "assistant", "content": "b" * 400}]
     assert AgentRunner._keep_tail(msgs, 8000) == msgs

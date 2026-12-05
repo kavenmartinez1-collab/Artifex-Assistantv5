@@ -206,15 +206,28 @@ def test_third_copy_of_a_script_is_a_stall(repo):
 
 # -- checkpoint and compaction ------------------------------------------------
 
-def test_progress_line_at_half_and_three_quarters_only(repo):
+def _progress(a, r, used, **kw):
+    return [n for n in a.after_round(r, [], minutes_used=used, **kw) if "PROGRESS" in n]
+
+
+def test_progress_line_every_round_with_rounds_left(repo):
     a = RunAssist(str(repo))
-    kw = dict(max_rounds=80, minutes_total=120)
-    got = []
-    for r, used in [(10, 20), (20, 59), (21, 61), (22, 62), (40, 80), (50, 91), (60, 100)]:
-        got += [(r, n) for n in a.after_round(r, [], minutes_used=used, **kw) if "PROGRESS" in n]
-    assert [r for r, _ in got] == [21, 50]
-    assert got[0][1] == "[PROGRESS] Round 21 of 80 · 61 of 120 minutes used."
-    assert a.after_round(70, [], progress=False, **kw) == []
+    kw = dict(max_rounds=60, minutes_total=180)
+    assert _progress(a, 1, 1, **kw) == ["[PROGRESS] Round 1 of 60: 59 rounds left."]
+    # time far behind the rounds: no "11 of 180 minutes", it read as plenty left
+    assert _progress(a, 45, 11, **kw) == ["[PROGRESS] Round 45 of 60: 15 rounds left."]
+    assert _progress(a, 59, 14, **kw) == ["[PROGRESS] Round 59 of 60: 1 round left."]
+    assert _progress(a, 60, 15, **kw) == ["[PROGRESS] Round 60 of 60: this was the last round."]
+    assert a.after_round(30, [], progress=False, **kw) == []
+
+
+def test_progress_shows_minutes_when_time_is_the_tighter_limit(repo):
+    a = RunAssist(str(repo))
+    assert _progress(a, 21, 61, max_rounds=80, minutes_total=120) == [
+        "[PROGRESS] Round 21 of 80: 59 rounds left · 61 of 120 minutes used."]
+    assert _progress(a, 5, 30, max_rounds=0, minutes_total=60) == [
+        "[PROGRESS] 30 of 60 minutes used."]
+    assert _progress(a, 5, 30, max_rounds=0, minutes_total=0) == []
 
 
 def test_harness_rerun_with_mostly_new_output_shows_the_new_output(repo):

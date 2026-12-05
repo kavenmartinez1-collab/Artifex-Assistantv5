@@ -492,7 +492,8 @@ class AgentRunner:
         acted = False          # an action ran in this turn
         steer_nudged = False   # the one "carry on" nudge after a mid-turn message
 
-        for rnd in range(1, (max_rounds or self.config.max_rounds) + 1):
+        self._max_rounds = max_rounds or self.config.max_rounds
+        for rnd in range(1, self._max_rounds + 1):
             self._round = rnd
             self._untrusted = self._untrusted or self._untrusted_next
             if self.control.stop_requested:
@@ -1001,10 +1002,31 @@ class AgentRunner:
                                                   interactive=True)
             else:
                 content = build_autonomous_prompt(base, self.goal, repo_map=self._repo_map)
+        content += self._limits_note()
         if history and history[0].get("role") == "system":
             history[0]["content"] = content
         else:
             history.insert(0, {"role": "system", "content": content})
+
+    def _limits_note(self) -> str:
+        """The run's round (and time) limit, stated once in the system prompt.
+
+        Without it the model cannot plan to a deadline: a planning run
+        (2026-12-05, Qwen4 v47p) kept verifying until its 60 rounds ran out
+        and never wrote the plan it was asked for. A round counter rides on
+        each round's tool feedback (core/agent_assist.py). Facts only; off in
+        interactive sessions, which have no fixed budget per turn."""
+        if (self.config.interactive or not self.config.framing
+                or not self.config.progress_notes or not self.config.assist):
+            return ""
+        rounds = getattr(self, "_max_rounds", 0) or self.config.max_rounds
+        if not rounds:
+            return ""
+        note = (f"\n\nLimits: this session stops after {rounds} rounds (a round is one "
+                "reply with its tool calls)")
+        if self.config.wall_clock_s:
+            note += f" or {self.config.wall_clock_s / 60:.0f} minutes, whichever comes first"
+        return note + ". Each round's tool results end with the round count."
 
     def _engine_ctx(self) -> int:
         try:
@@ -1384,7 +1406,8 @@ class AgentRunner:
         try:
             notes = self._assist.after_round(
                 rnd, round_edits, run=self._assist_rerun, goal=self.goal,
-                max_rounds=self.config.max_rounds, minutes_used=used,
+                max_rounds=getattr(self, "_max_rounds", 0) or self.config.max_rounds,
+                minutes_used=used,
                 minutes_total=self.config.wall_clock_s / 60,
                 progress=not self.config.interactive)
         except Exception as e:  # noqa: BLE001
