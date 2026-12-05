@@ -1134,18 +1134,13 @@ class AgentRunner:
         budget = int(context_input_budget(engine_ctx, self.config.max_tokens)
                      / self._tok_scale)
         # Recent tail kept verbatim: newest messages up to ~35% of budget.
-        keep_budget = int(budget * 0.35)
-        recent, acc = [], 0
-        for msg in reversed(compressible):
-            t = _count_tokens([msg])
-            if acc + t > keep_budget and recent:
-                break
-            recent.append(msg)
-            acc += t
-        recent.reverse()
+        recent = self._keep_tail(compressible, int(budget * 0.35))
         old = compressible[:len(compressible) - len(recent)]
         if not old:
-            return None
+            if all(a is b for a, b in zip(recent, compressible)):
+                return None
+            # Nothing to summarize, but clipping big outputs made room.
+            return [history[0]] + ([pinned] if pinned else []) + recent
 
         summary = self._synopsis_from_cache()
         if summary:
@@ -1216,6 +1211,57 @@ class AgentRunner:
         if len(summary) < 40:   # empty / degenerate — let key points handle it
             return None
         return self._with_summary(history, pinned, recent, summary)
+
+    # A message that would get less room than this (heuristic tokens) once
+    # clipped ends the kept tail instead.
+    _TAIL_CLIP_MIN = 500
+
+    @classmethod
+    def _keep_tail(cls, msgs, keep_budget):
+        """The newest messages kept verbatim after compaction, filling
+        keep_budget (heuristic tokens).
+
+        A big text message (a hex dump, a long file read) is clipped to its
+        head and tail instead of ending the tail there or filling it alone.
+        Ending there kept 1-3 messages and folded the model's recent
+        reasoning into the summary (2026-12-05, Qwen4 pockie bench: 34K ->
+        4.5K tokens, then it re-derived findings it already had). The newest
+        message gets at most half the budget, each older one a quarter, so
+        the turns around them fit too.
+        """
+        from core.inference import _count_tokens
+        recent, acc = [], 0
+        for msg in reversed(msgs):
+            left = keep_budget - acc
+            room = min(left, keep_budget // 4 if recent else keep_budget // 2)
+            t = _count_tokens([msg])
+            content = msg.get("content")
+            if t > room and isinstance(content, str):
+                other = _count_tokens([{**msg, "content": ""}])
+                keep_chars = (room - other) * 4
+                if keep_chars >= cls._TAIL_CLIP_MIN * 4:
+                    msg = {**msg, "content": cls._clip_middle(content, keep_chars)}
+                    t = _count_tokens([msg])
+            if t > left and recent:
+                break
+            recent.append(msg)
+            acc += t
+            if acc >= keep_budget:
+                break
+        recent.reverse()
+        return recent
+
+    @staticmethod
+    def _clip_middle(text, keep_chars):
+        """Head and tail of text in about keep_chars, with a marker between."""
+        if len(text) <= keep_chars:
+            return text
+        marker = (f"\n[... {{}} characters cut when the session was compacted; "
+                  f"re-run the tool for the full output ...]\n")
+        body = max(keep_chars - len(marker) - 8, 0)
+        head, tail = body * 2 // 3, body // 3
+        cut = len(text) - head - tail
+        return text[:head] + marker.format(cut) + (text[-tail:] if tail else "")
 
     @staticmethod
     def _with_summary(history, pinned, recent, summary):

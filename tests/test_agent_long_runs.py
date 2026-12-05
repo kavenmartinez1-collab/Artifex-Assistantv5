@@ -266,3 +266,34 @@ def test_synopsis_room_scales_with_window_and_carries_old_summary():
     assert seen["max_tokens"] > 768
     assert "carry every fact of it forward" in seen["prompt"]
     assert "fact A" in seen["prompt"]
+
+
+def test_big_tool_output_is_clipped_not_where_the_kept_tail_ends():
+    # 2026-12-05: a hex dump two messages back ended the kept tail, so the
+    # model's reasoning before it went into the summary (34K -> 4.5K tok).
+    msgs = [{"role": "assistant", "content": f"finding {i}: " + "r" * 2000} for i in range(6)]
+    msgs.append({"role": "tool", "tool_call_id": "a", "content": "00 1f " * 20000})
+    msgs.append({"role": "assistant", "content": "next step " + "n" * 400})
+    kept = AgentRunner._keep_tail(msgs, 8000)
+    assert kept[-1] is msgs[-1]
+    dump = [m for m in kept if m.get("role") == "tool"][0]
+    assert dump["tool_call_id"] == "a" and "cut when the session was compacted" in dump["content"]
+    assert len(kept) == len(msgs)                     # every finding survived
+    assert _count_tokens(kept) <= 8600
+    # a longer history fills the budget instead of stopping at the dump
+    longer = [{"role": "assistant", "content": "older " + "o" * 2000}] * 20 + msgs
+    kept = AgentRunner._keep_tail(longer, 8000)
+    assert len(kept) > len(msgs) and 7000 <= _count_tokens(kept) <= 8600
+
+
+def test_newest_huge_message_leaves_room_for_the_turns_before_it():
+    msgs = [{"role": "assistant", "content": "plan " + "p" * 3000},
+            {"role": "tool", "tool_call_id": "b", "content": "x" * 200000}]
+    kept = AgentRunner._keep_tail(msgs, 10000)
+    assert len(kept) == 2 and kept[0]["content"].startswith("plan")
+    assert _count_tokens([kept[1]]) <= 5100
+
+
+def test_small_history_kept_whole():
+    msgs = [{"role": "user", "content": "a" * 400}, {"role": "assistant", "content": "b" * 400}]
+    assert AgentRunner._keep_tail(msgs, 8000) == msgs

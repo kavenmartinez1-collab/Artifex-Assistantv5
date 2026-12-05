@@ -78,7 +78,7 @@ def test_failed_compaction_is_not_retried_every_round():
     eng = Eng([])                 # every synopsis comes back empty
     r = _runner(eng)
     # few, huge messages: over the trigger, but key points have nothing to fold
-    hist = _hist(n=3, size=120000)
+    hist = _hist(n=6, size=120000)
     new, did = r._compact_if_needed(hist, 98304, 15)
     assert not did and new == hist
     first = len(eng.calls)
