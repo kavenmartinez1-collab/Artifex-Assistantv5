@@ -1531,6 +1531,25 @@ def _search_ddg_lite(query, max_results=8):
         return None
 
 
+SEARCH_QUERY_MAX_WORDS = 8
+
+
+def search_query_length_note(query):
+    """Warning to prepend to a search result when the query is long.
+
+    Bench 2026-12-04 (v31/v32): Qwen4 packed every field name it wanted into
+    one 14-20 word query; the search timed out or returned unrelated pages, and
+    it never found the spec that a 4-word query returns first. The search still
+    runs; the note only tells the model why the results may be poor.
+    """
+    n = len(query.split())
+    if n <= SEARCH_QUERY_MAX_WORDS:
+        return ""
+    return (f"Note: your query has {n} words. Search engines work best with 3-{SEARCH_QUERY_MAX_WORDS} "
+            "plain words (e.g. 'PNG file format specification'). If these results are off-topic, "
+            "search again with a shorter query, then read the best result.\n\n")
+
+
 def run_web_search(query, max_results=8):
     """
     Run a web search with retry and fallback.
@@ -3163,7 +3182,8 @@ def run_agent_action(action, confirm_cb=None, policy_check=True, cwd=None):
     elif action.type == "python":
         return run_python_snippet(content, cwd=cwd)
     elif action.type == "search":
-        return run_web_search(content)
+        ok, out = run_web_search(content)
+        return ok, search_query_length_note(content) + out
     elif action.type == "read_file":
         return run_read_file(content)
     elif action.type == "web_read":
