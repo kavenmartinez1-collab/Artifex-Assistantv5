@@ -96,6 +96,16 @@ class TestFragmentAndRender:
         assert "PDF: 10 pages" in out and "PlaceObject2 ... 7" in out
         assert "--- Page 1 ---" in out
 
+    def test_first_read_ends_with_how_to_use_the_outline(self):
+        doc = {"total_pages": 50, "pages": ["w" * 3000] * 50,
+               "outline": [[0, "Chapter 2: Structure", 27], [1, "The header", 27]]}
+        out = pdf_text.render(doc, "https://x.org/s.pdf", budget=11000)
+        assert out.rstrip().endswith("Do that before relying on memory.]")
+        assert '@web_read("https://x.org/s.pdf#page=N")' in out and len(out) < 12000
+        # no footer when the model already navigated, or when the whole PDF was shown
+        assert "Next step" not in pdf_text.render(doc, "https://x.org/s.pdf#page=27", page=27)
+        assert "Next step" not in pdf_text.render(self._doc(), "https://x.org/s.pdf", budget=50000)
+
     def test_page_jump(self):
         out = pdf_text.render(self._doc(), "https://x.org/s.pdf#page=7", page=7)
         assert "Showing pages 7-" in out and "--- Page 6 ---" not in out

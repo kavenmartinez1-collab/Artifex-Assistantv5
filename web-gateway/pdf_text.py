@@ -193,7 +193,8 @@ def render(doc: dict, url: str, page: Optional[int] = None,
         lines.append("\n".join(out))
 
     head = "\n".join(lines)
-    left = max(budget - len(head) - 400, 1_000)
+    outline_shown = page is None and not search and bool(doc.get("outline"))
+    left = max(budget - len(head) - 400 - (500 if outline_shown else 0), 1_000)   # 500 = footer below
     body, end = [], start - 1
     for i in range(start - 1, n):
         block = f"--- Page {i + 1} ---\n{pages[i].strip()}"
@@ -213,7 +214,17 @@ def render(doc: dict, url: str, page: Optional[int] = None,
     if end < n:
         nav += f" Next: {base}#page={end + 1}"
     nav += f" Jump: {base}#page=N or {base}#search=word]"
-    return "\n\n".join(x for x in (nav, head, "\n\n".join(body)) if x)
+    # Bench 2026-12-04 v34: the model opened a 243-page spec, got the outline (with the
+    # exact pages it needed), read the cover/copyright pages that follow, decided "the
+    # search engine isn't helpful" and went on from (wrong) memory. The outline sat in the
+    # middle of the result; this puts the way to use it LAST, where the model acts on it.
+    footer = ""
+    if outline_shown and n > end:
+        footer = (f"[Next step: this was only pages {start}-{end} of {total}. Find the section you need "
+                  f"in the outline above and read it: @web_read(\"{base}#page=N\") with N from the "
+                  f"outline, or @web_read(\"{base}#search=term\") to open the first page that mentions "
+                  f"a term. Do that before relying on memory.]")
+    return "\n\n".join(x for x in (nav, head, "\n\n".join(body), footer) if x)
 
 
 if __name__ == "__main__":
