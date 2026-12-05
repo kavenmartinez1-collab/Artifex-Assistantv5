@@ -51,6 +51,15 @@ engines:
     shortcut: ddg
     disabled: false
 
+  # On (2026-12-04): with google "access denied", google cse out of quota and duckduckgo
+  # behind a CAPTCHA, bing was the only engine left and returned junk for technical
+  # terms ("SWF19 spec PlaceObject2 tag" -> a vocal-lesson page). Yahoo put the SWF spec
+  # PDF first for "SWF file format specification" and the right tag page for field names.
+  - name: yahoo
+    engine: yahoo
+    shortcut: yh
+    disabled: false
+
   - name: wikipedia
     engine: wikipedia
     shortcut: wp
