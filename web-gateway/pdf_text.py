@@ -218,12 +218,13 @@ def render(doc: dict, url: str, page: Optional[int] = None,
     # exact pages it needed), read the cover/copyright pages that follow, decided "the
     # search engine isn't helpful" and went on from (wrong) memory. The outline sat in the
     # middle of the result; this puts the way to use it LAST, where the model acts on it.
+    # Factual only (how to open a section), no advice: v35 Inkling then jumped straight to
+    # the header and tag-table pages. Plain URLs, so it reads right in text and native mode.
     footer = ""
     if outline_shown and n > end:
-        footer = (f"[Next step: this was only pages {start}-{end} of {total}. Find the section you need "
-                  f"in the outline above and read it: @web_read(\"{base}#page=N\") with N from the "
-                  f"outline, or @web_read(\"{base}#search=term\") to open the first page that mentions "
-                  f"a term. Do that before relying on memory.]")
+        footer = (f"[Shown: pages {start}-{end} of {total}. Open a section from the outline above "
+                  f"with {base}#page=N, or the first page that mentions a term with "
+                  f"{base}#search=term.]")
     return "\n\n".join(x for x in (nav, head, "\n\n".join(body), footer) if x)
 
 

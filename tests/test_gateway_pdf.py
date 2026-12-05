@@ -100,11 +100,12 @@ class TestFragmentAndRender:
         doc = {"total_pages": 50, "pages": ["w" * 3000] * 50,
                "outline": [[0, "Chapter 2: Structure", 27], [1, "The header", 27]]}
         out = pdf_text.render(doc, "https://x.org/s.pdf", budget=11000)
-        assert out.rstrip().endswith("Do that before relying on memory.]")
-        assert '@web_read("https://x.org/s.pdf#page=N")' in out and len(out) < 12000
+        assert out.rstrip().endswith("https://x.org/s.pdf#search=term.]")
+        assert "[Shown: pages 1-" in out and "https://x.org/s.pdf#page=N" in out and len(out) < 12000
+        assert "memory" not in out   # factual, no advice
         # no footer when the model already navigated, or when the whole PDF was shown
-        assert "Next step" not in pdf_text.render(doc, "https://x.org/s.pdf#page=27", page=27)
-        assert "Next step" not in pdf_text.render(self._doc(), "https://x.org/s.pdf", budget=50000)
+        assert "[Shown:" not in pdf_text.render(doc, "https://x.org/s.pdf#page=27", page=27)
+        assert "[Shown:" not in pdf_text.render(self._doc(), "https://x.org/s.pdf", budget=50000)
 
     def test_page_jump(self):
         out = pdf_text.render(self._doc(), "https://x.org/s.pdf#page=7", page=7)

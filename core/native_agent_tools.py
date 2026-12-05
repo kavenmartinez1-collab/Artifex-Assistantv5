@@ -61,9 +61,15 @@ AGENT_NATIVE_TOOLS = [
     _fn("search_files", "Search file contents for a regular expression.",
         {"pattern": _S, "path": dict(_S, description="File or folder to search.")},
         ["pattern", "path"]),
-    _fn("web_search", "Search the web. Returns numbered results.",
+    # 2026-12-04 bench: with "Search the web." alone Qwen4 never searched (v39: 80 rounds) and
+    # rebuilt a documented file format from wrong memory. Tool descriptions are where a
+    # natively-trained model decides when to call a tool, so the one hint lives here.
+    _fn("web_search", "Search the web. Use it to look up documentation and "
+        "specifications (file formats, protocols, APIs) instead of relying on memory. "
+        "Returns numbered results.",
         {"query": _S}, ["query"]),
-    _fn("web_read", "Read a web page: a result number from web_search, or a URL.",
+    _fn("web_read", "Read a web page or PDF: a result number from web_search, or a URL. "
+        "For a long PDF, add #page=N or #search=term to the URL to jump to that part.",
         {"ref": _S}, ["ref"]),
     _fn(FINISH_TOOL, "Call when the goal is fully done (or you are blocked), "
         "with a short summary for the user.",

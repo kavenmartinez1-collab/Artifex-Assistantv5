@@ -78,7 +78,7 @@ def _check_gateway():
     return _gateway_available
 
 
-def _gateway_post(endpoint, payload):
+def _gateway_post(endpoint, payload, timeout=60):
     """POST JSON to the web gateway. Returns (success, data_dict) or (False, error_str)."""
     url = f"{WEB_GATEWAY_URL}{endpoint}"
     body = json.dumps(payload).encode("utf-8")
@@ -87,7 +87,7 @@ def _gateway_post(endpoint, payload):
         headers["X-Gateway-Token"] = GATEWAY_AUTH_TOKEN
     req = Request(url, data=body, headers=headers, method="POST")
     try:
-        with urlopen(req, timeout=60) as resp:
+        with urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             return True, data
     except HTTPError as e:
@@ -1531,32 +1531,74 @@ def _search_ddg_lite(query, max_results=8):
         return None
 
 
-SEARCH_QUERY_MAX_WORDS = 8
+SEARCH_QUERY_MAX_WORDS = 8   # a plain query up to this long is sent as-is
+_SEARCH_OPERATOR = re.compile(r"^(?:OR|AND|NOT)$|^-?site:\S*$|^-\S+$")
+_SEARCH_NUMBER = re.compile(r"^(?:0x[0-9a-f]+|\d+(?:\.\d+)?)$", re.I)
+SEARCH_SHORT_WORDS = 4
 
 
-def search_query_length_note(query):
-    """Warning to prepend to a search result when the query is long.
+def search_query_variants(query):
+    """The query/queries actually sent to the search engine.
 
-    Bench 2026-12-04 (v31/v32): Qwen4 packed every field name it wanted into
-    one 14-20 word query; the search timed out or returned unrelated pages, and
-    it never found the spec that a 4-word query returns first. The search still
-    runs; the note only tells the model why the results may be poor.
+    Qwen's hosted search does not rely on the model writing search-engine
+    queries: the platform rewrites the query (several times) before retrieval.
+    Bench 2026-12-04: self-hosted Qwen4 wrote 9-20 word, quoted, OR-joined,
+    field-name queries; the engines timed out or returned unrelated pages.
+    So, without telling the model anything: a plain query of up to 8 words
+    goes as-is; otherwise send (1) the query without quotes/operators and
+    (2) a short one - its first few topic words, numbers and repeats dropped.
     """
-    # v33: with only the word-count warning it shortened queries but kept them narrow
-    # ('"tag 69" OR "tag code 69" metadata') and got junk (a pension office, a DIY store).
-    # Quotes/OR and field names or numbers are what make a query miss the spec.
-    problems = []
-    n = len(query.split())
-    if n > SEARCH_QUERY_MAX_WORDS:
-        problems.append(f"has {n} words (3-{SEARCH_QUERY_MAX_WORDS} work best)")
-    if '"' in query or re.search(r"\bOR\b|\bAND\b|\bsite:", query):
-        problems.append("uses quotes/OR/site:, which these engines handle badly")
-    if not problems:
-        return ""
-    return ("Note: your query " + " and ".join(problems) + ". Search for the topic by name in plain "
-            "words, not for a specific field, tag or number: e.g. 'PNG file format specification', "
-            "not '\"chunk 0x49\" OR IHDR bit order'. Then read the spec or the best result. If these "
-            "results are off-topic, search again that way.\n\n")
+    q = " ".join((query or "").split())
+    words = q.split()
+    has_ops = '"' in q or any(_SEARCH_OPERATOR.match(w) for w in words)
+    if len(words) <= SEARCH_QUERY_MAX_WORDS and not has_ops:
+        return [q]
+    cleaned = [w.strip('"\'()[]{}') for w in q.replace('"', " ").split()]
+    cleaned = [w for w in cleaned if w and not _SEARCH_OPERATOR.match(w)]
+    full = " ".join(cleaned[:12])
+    short, seen = [], set()
+    for w in cleaned:
+        k = w.lower()
+        if _SEARCH_NUMBER.match(w) or k in seen:
+            continue
+        seen.add(k)
+        short.append(w)
+        if len(short) == SEARCH_SHORT_WORDS:
+            break
+    out = []
+    for v in (" ".join(short), full):
+        if v and v not in out:
+            out.append(v)
+    return out or [q]
+
+
+def _gateway_search_merged(variants, max_results):
+    """Run each variant through the gateway in parallel; interleave, dedupe by URL.
+
+    Drops results whose URL has no host (SearXNG's Brave engine returns
+    "http:///go/v1/..." redirect stubs): web_read can never open them.
+    A variant that has not answered in 40 s is skipped (long queries are what
+    time out at the gateway), so one slow query cannot stall the round.
+    """
+    from concurrent.futures import ThreadPoolExecutor, wait
+    from urllib.parse import urlparse
+    pool = ThreadPoolExecutor(max_workers=max(1, len(variants)))
+    futs = [pool.submit(_gateway_post, "/search", {"query": v, "max_results": max_results + 5})
+            for v in variants]
+    wait(futs, timeout=40)
+    pool.shutdown(wait=False)
+    lists = []
+    for f in futs:
+        ok, data = f.result() if f.done() else (False, None)
+        lists.append([r for r in ((data or {}).get("results") or [] if ok else [])
+                      if urlparse(r.get("url", "")).hostname])
+    merged, seen = [], set()
+    for i in range(max((len(x) for x in lists), default=0)):
+        for x in lists:
+            if i < len(x) and x[i].get("url") not in seen:
+                seen.add(x[i].get("url"))
+                merged.append(x[i])
+    return merged[:max_results]
 
 
 def run_web_search(query, max_results=8):
@@ -1575,19 +1617,17 @@ def run_web_search(query, max_results=8):
 
     # --- Layer 0: Web Gateway (preferred — sanitized, SearXNG-backed) ---
     if _check_gateway():
-        ok, data = _gateway_post("/search", {"query": query, "max_results": max_results + 5})
-        # Drop results whose URL has no host (SearXNG's Brave engine returns
-        # "http:///go/v1/..." redirect stubs): web_read can never open them, and a
-        # model that picks one wastes the read on "No hostname in URL".
-        from urllib.parse import urlparse
-        gw_results = [r for r in ((data or {}).get("results") or [] if ok else [])
-                      if urlparse(r.get("url", "")).hostname][:max_results]
+        variants = search_query_variants(query)
+        gw_results = _gateway_search_merged(variants, max_results)
         if gw_results:
             first = _remember_search_results([
                 {"title": r.get("title", ""), "url": r.get("url", ""), "body": r.get("snippet", "")}
                 for r in gw_results
             ])
             lines = []
+            if variants != [query.strip()]:
+                # Factual, like the queries Qwen's hosted search reports back; no advice.
+                lines += ["Searched: " + " | ".join(f'"{v}"' for v in variants), ""]
             for i, r in enumerate(gw_results, first):
                 lines.append(f"[{i}] {r.get('title', 'No title')}")
                 lines.append(f"    {r.get('url', '')}")
@@ -1617,11 +1657,7 @@ def run_web_search(query, max_results=8):
         # Was "DuckDuckGo may be rate-limiting requests. Try again in a minute": with the
         # gateway up, the usual cause is a long query that timed out (gateway 504), and the
         # model read the old text as "search is down" and never searched again (bench v31).
-        return True, (
-            "No results (the search found nothing or timed out). Search is working: retry now "
-            "with 3-6 plain words naming the topic, no quotes or OR (e.g. 'PNG file format "
-            "specification')."
-        )
+        return True, "No results found."   # neutral: the old "DuckDuckGo may be rate-limiting" text made a model give up on search
 
     # --- Format results (same as before) ---
     first = _remember_search_results([
@@ -3195,8 +3231,9 @@ def run_agent_action(action, confirm_cb=None, policy_check=True, cwd=None):
     elif action.type == "python":
         return run_python_snippet(content, cwd=cwd)
     elif action.type == "search":
-        ok, out = run_web_search(content)
-        return ok, search_query_length_note(content) + out
+        # No steering note on the result (user's call 2026-12-04: notes push the model off its own path;
+        # bad queries are rewritten inside run_web_search instead, like Qwen's hosted search).
+        return run_web_search(content)
     elif action.type == "read_file":
         return run_read_file(content)
     elif action.type == "web_read":
