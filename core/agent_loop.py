@@ -1026,7 +1026,8 @@ class AgentRunner:
                 "reply with its tool calls)")
         if self.config.wall_clock_s:
             note += f" or {self.config.wall_clock_s / 60:.0f} minutes, whichever comes first"
-        return note + ". Each round's tool results end with the round count."
+        return note + (". Each round's tool results end with a [PROGRESS] line saying which "
+                       "round just finished and which round your next reply will be.")
 
     def _engine_ctx(self) -> int:
         try:

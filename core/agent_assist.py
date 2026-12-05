@@ -398,7 +398,12 @@ class RunAssist:
         came 15 rounds before the end of a 60-round run and the model never
         saw the deadline coming (2026-12-05, Qwen4 v47p). Minutes are shown
         only when time is the tighter limit: "11 of 180 minutes used" next to
-        "Round 45 of 60" read as plenty of time left."""
+        "Round 45 of 60" read as plenty of time left.
+
+        The line names the round just finished AND the round the next reply
+        will be: "Round 58 of 60: 2 rounds left" was read as "I am in round
+        58", so in its real last round the model thought one was left and
+        never wrote its plan (2026-12-05, Qwen4 v48p)."""
         round_frac = rnd / max_rounds if max_rounds else 0.0
         time_frac = used / total if total else 0.0
         if not max_rounds and not total:
@@ -406,9 +411,14 @@ class RunAssist:
         parts = []
         if max_rounds:
             left = max(max_rounds - rnd, 0)
-            parts.append(f"Round {rnd} of {max_rounds}: "
-                         + ("this was the last round" if left == 0 else
-                            f"{left} round{'s' if left != 1 else ''} left"))
+            done = f"Round {rnd} of {max_rounds} is done"
+            if left == 0:
+                parts.append(done + "; that was the last round")
+            elif left == 1:
+                parts.append(done + f"; your next reply is round {rnd + 1}, the last round")
+            else:
+                parts.append(done + f"; your next reply is round {rnd + 1} ({left} rounds left"
+                             " including it)")
         if total and time_frac >= round_frac:
             parts.append(f"{used:.0f} of {total:.0f} minutes used")
         return "[PROGRESS] " + " · ".join(parts) + "."

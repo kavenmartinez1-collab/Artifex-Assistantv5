@@ -213,18 +213,23 @@ def _progress(a, r, used, **kw):
 def test_progress_line_every_round_with_rounds_left(repo):
     a = RunAssist(str(repo))
     kw = dict(max_rounds=60, minutes_total=180)
-    assert _progress(a, 1, 1, **kw) == ["[PROGRESS] Round 1 of 60: 59 rounds left."]
+    assert _progress(a, 1, 1, **kw) == [
+        "[PROGRESS] Round 1 of 60 is done; your next reply is round 2 (59 rounds left including it)."]
     # time far behind the rounds: no "11 of 180 minutes", it read as plenty left
-    assert _progress(a, 45, 11, **kw) == ["[PROGRESS] Round 45 of 60: 15 rounds left."]
-    assert _progress(a, 59, 14, **kw) == ["[PROGRESS] Round 59 of 60: 1 round left."]
-    assert _progress(a, 60, 15, **kw) == ["[PROGRESS] Round 60 of 60: this was the last round."]
+    assert _progress(a, 45, 11, **kw) == [
+        "[PROGRESS] Round 45 of 60 is done; your next reply is round 46 (15 rounds left including it)."]
+    assert _progress(a, 59, 14, **kw) == [
+        "[PROGRESS] Round 59 of 60 is done; your next reply is round 60, the last round."]
+    assert _progress(a, 60, 15, **kw) == [
+        "[PROGRESS] Round 60 of 60 is done; that was the last round."]
     assert a.after_round(30, [], progress=False, **kw) == []
 
 
 def test_progress_shows_minutes_when_time_is_the_tighter_limit(repo):
     a = RunAssist(str(repo))
     assert _progress(a, 21, 61, max_rounds=80, minutes_total=120) == [
-        "[PROGRESS] Round 21 of 80: 59 rounds left · 61 of 120 minutes used."]
+        "[PROGRESS] Round 21 of 80 is done; your next reply is round 22 (59 rounds left"
+        " including it) · 61 of 120 minutes used."]
     assert _progress(a, 5, 30, max_rounds=0, minutes_total=60) == [
         "[PROGRESS] 30 of 60 minutes used."]
     assert _progress(a, 5, 30, max_rounds=0, minutes_total=0) == []
