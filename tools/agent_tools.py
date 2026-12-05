@@ -1542,12 +1542,21 @@ def search_query_length_note(query):
     it never found the spec that a 4-word query returns first. The search still
     runs; the note only tells the model why the results may be poor.
     """
+    # v33: with only the word-count warning it shortened queries but kept them narrow
+    # ('"tag 69" OR "tag code 69" metadata') and got junk (a pension office, a DIY store).
+    # Quotes/OR and field names or numbers are what make a query miss the spec.
+    problems = []
     n = len(query.split())
-    if n <= SEARCH_QUERY_MAX_WORDS:
+    if n > SEARCH_QUERY_MAX_WORDS:
+        problems.append(f"has {n} words (3-{SEARCH_QUERY_MAX_WORDS} work best)")
+    if '"' in query or re.search(r"\bOR\b|\bAND\b|\bsite:", query):
+        problems.append("uses quotes/OR/site:, which these engines handle badly")
+    if not problems:
         return ""
-    return (f"Note: your query has {n} words. Search engines work best with 3-{SEARCH_QUERY_MAX_WORDS} "
-            "plain words (e.g. 'PNG file format specification'). If these results are off-topic, "
-            "search again with a shorter query, then read the best result.\n\n")
+    return ("Note: your query " + " and ".join(problems) + ". Search for the topic by name in plain "
+            "words, not for a specific field, tag or number: e.g. 'PNG file format specification', "
+            "not '\"chunk 0x49\" OR IHDR bit order'. Then read the spec or the best result. If these "
+            "results are off-topic, search again that way.\n\n")
 
 
 def run_web_search(query, max_results=8):
@@ -1605,9 +1614,13 @@ def run_web_search(query, max_results=8):
     if not results:
         if _per_search_numbering():
             _last_search_results = []
+        # Was "DuckDuckGo may be rate-limiting requests. Try again in a minute": with the
+        # gateway up, the usual cause is a long query that timed out (gateway 504), and the
+        # model read the old text as "search is down" and never searched again (bench v31).
         return True, (
-            "No results found. DuckDuckGo may be rate-limiting requests.\n"
-            "Try again in a minute, or try a different/simpler query."
+            "No results (the search found nothing or timed out). Search is working: retry now "
+            "with 3-6 plain words naming the topic, no quotes or OR (e.g. 'PNG file format "
+            "specification')."
         )
 
     # --- Format results (same as before) ---

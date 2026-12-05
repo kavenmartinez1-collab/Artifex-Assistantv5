@@ -41,7 +41,7 @@ TOOLS:
 - @glob("**/*.py") — find files by pattern
 - @trace_imports("path") — show import dependencies
 - @sysinfo() — this machine's specs: OS, CPU, RAM, GPUs, disks (use this, NOT shell commands)
-- @search("query") — web search. Keep queries SHORT (2-5 keywords, no quotes unless you need an exact phrase); if a search returns no results, broaden/simplify it instead of repeating; never guess a fact you could look up (API names, constants, spec values) — search for it, then read the top result. Search FIRST when the task involves a documented file format, protocol or API you don't know byte-for-byte: read its spec before writing a parser or client.
+- @search("query") — web search. Keep queries SHORT (2-5 keywords, no quotes unless you need an exact phrase); if a search returns no results, broaden/simplify it instead of repeating; never guess a fact you could look up (API names, constants, spec values) — search for it, then read the top result. Search FIRST when the task involves a documented file format, protocol or API you don't know byte-for-byte: read its spec before writing a parser or client. To find a spec, search the format's name plus 'specification' (e.g. 'PNG file format specification'), not a field name or tag number.
 - @web_read(N) or @web_read("url") — read web page or search result (PDFs too: add #page=N or #search=word to the URL to move through one)
 - @download("url") — download file to cwd
 - @view_image("path") or @view_image("path", "question") — look at ONE image
@@ -201,7 +201,7 @@ TOOLS:
 - @glob("**/*.py") — find files by pattern
 - @trace_imports("path") — show import dependencies
 - @sysinfo() — this machine's specs: OS, CPU, RAM, GPUs, disks (use this, NOT shell commands)
-- @search("query") — web search. Keep queries SHORT (2-5 keywords, no quotes unless you need an exact phrase); if a search returns no results, broaden/simplify it instead of repeating; never guess a fact you could look up (API names, constants, spec values) — search for it, then read the top result. Search FIRST when the task involves a documented file format, protocol or API you don't know byte-for-byte: read its spec before writing a parser or client.
+- @search("query") — web search. Keep queries SHORT (2-5 keywords, no quotes unless you need an exact phrase); if a search returns no results, broaden/simplify it instead of repeating; never guess a fact you could look up (API names, constants, spec values) — search for it, then read the top result. Search FIRST when the task involves a documented file format, protocol or API you don't know byte-for-byte: read its spec before writing a parser or client. To find a spec, search the format's name plus 'specification' (e.g. 'PNG file format specification'), not a field name or tag number.
 - @web_read(N) or @web_read("url") — read web page or search result (PDFs too: add #page=N or #search=word to the URL to move through one)
 - @download("url") — download file to cwd
 - ```bash``` — shell commands
