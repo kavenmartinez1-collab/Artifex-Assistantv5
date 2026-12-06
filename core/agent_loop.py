@@ -1492,13 +1492,24 @@ class AgentRunner:
                 max_rounds=getattr(self, "_max_rounds", 0) or self.config.max_rounds,
                 minutes_used=used,
                 minutes_total=self.config.wall_clock_s / 60,
-                progress=not self.config.interactive)
+                progress=not self.config.interactive,
+                ledger=self._score_ledger())
         except Exception as e:  # noqa: BLE001
             _log.warning("assist after_round failed: %s", e)
             return []
         for n in notes:
             self.emit(AgentEvent("assist", text=n, round=rnd))
         return notes
+
+    def _score_ledger(self):
+        """The scoreboard's measured state for the progress line, or None."""
+        if self._score is None:
+            return None
+        try:
+            return self._score.ledger()
+        except Exception as e:  # noqa: BLE001
+            _log.warning("scoreboard ledger failed: %s", e)
+            return None
 
     def _assist_synopsis(self) -> str:
         if self._assist is None:

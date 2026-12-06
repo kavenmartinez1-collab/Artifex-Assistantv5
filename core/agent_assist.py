@@ -137,6 +137,9 @@ class RunAssist:
         self._status_before: Optional[str] = None
         self._git_root = self._find_git_root()
         self._index = None                       # ext -> (files, df, N)
+        self._reads: Dict[str, List[int]] = {}   # normalized path -> rounds read_file read it
+        self._read_names: Dict[str, str] = {}    # normalized path -> path as the model wrote it
+        self._milestones: set = set()
 
     # ── paths ────────────────────────────────────────────────────────────────
 
@@ -231,6 +234,8 @@ class RunAssist:
         output ('' for none): how a re-run command's output changed."""
         t = getattr(action, "type", "")
         self._round = max(self._round, rnd)
+        if t == "read_file":
+            return self._reread_note(action, ok, rnd)
         if t == "edit_file":
             if ok:
                 ap = self._abs(str(action.content).split("\x00", 1)[0])
@@ -254,6 +259,34 @@ class RunAssist:
         for f in self._deps(key):
             self.dirty.pop(f, None)
         return note
+
+    # Rounds between two reads of one file for the second to count as a
+    # re-read: reading chunk 1, then chunk 2 next round, is one read.
+    REREAD_GAP = 3
+
+    def _reread_note(self, action, ok: bool, rnd: int) -> str:
+        """A file read again after REREAD_GAP+ rounds: when it was read
+        before, and that a note keeps a fact word for word. v52 (2026-12-06,
+        Qwen4) read the crash log in rounds 1, 47, 71, 90, 126 and the client
+        source five times: after summarizing it had only a paraphrase left,
+        and it never pinned anything (native mode had no note tool then)."""
+        if not ok:
+            return ""
+        path = str(action.content or "").split("|", 1)[0].strip().strip("\"'")
+        if not path:
+            return ""
+        key = self._abs(path)
+        rel = self._read_names.setdefault(key, path.replace("\\", "/"))
+        rounds = self._reads.setdefault(key, [])
+        earlier = [r for r in rounds if r <= rnd - self.REREAD_GAP]
+        if not rounds or rounds[-1] != rnd:
+            rounds.append(rnd)
+        if not earlier:
+            return ""
+        shown = ", ".join(map(str, earlier[-5:]))
+        return (f"[harness] {rel} was also read in round{'s' if len(earlier) > 1 else ''} "
+                f"{shown} ({len(earlier) + 1} reads). The note tool keeps a fact word for "
+                "word when older rounds get summarized.")
 
     def _recent_dirty(self) -> Dict[str, int]:
         return {p: r for p, r in self.dirty.items()
@@ -296,7 +329,8 @@ class RunAssist:
                     run: Optional[Callable] = None,
                     goal: str = "", max_rounds: int = 0,
                     minutes_used: float = 0.0, minutes_total: float = 0.0,
-                    progress: bool = True) -> List[str]:
+                    progress: bool = True,
+                    ledger: Optional[dict] = None) -> List[str]:
         """Notes for the end of this round's tool feedback."""
         self._round = max(self._round, rnd)
         notes: List[str] = []
@@ -310,9 +344,68 @@ class RunAssist:
         notes += self._stall_notes(edited)
         if progress and self.progress:
             line = self._progress_line(rnd, max_rounds, minutes_used, minutes_total)
+            if line and ledger:
+                line = line[:-1] + " · " + self._ledger_text(ledger) + "."
             if line:
                 notes.append(line)
+            check = self._milestone(rnd, max_rounds, ledger)
+            if check:
+                notes.append(check)
         return notes
+
+    # ── progress ledger ──────────────────────────────────────────────────────
+
+    MILESTONES = (0.25, 0.5, 0.75)
+
+    def _ledger_text(self, ledger: dict) -> str:
+        """The scoreboard's measured state, one line: what changed, not how
+        many rounds went by. v52 (2026-12-06, Qwen4) read the round counter
+        146 times while writing 20 scratch scripts and never changed a file
+        the task was about; "files changed since the start: 21" counted the
+        scratch scripts and read like progress."""
+        n = ledger.get("existing", 0)
+        if n:
+            ex = (f"files that existed at the start changed: {n} "
+                  f"(last change in round {ledger.get('existing_round') or '?'})")
+        else:
+            ex = "files that existed at the start changed: 0"
+        chk = "check registered: no"
+        if ledger.get("check"):
+            ok = ledger.get("check_ok")
+            chk = "check: " + ("passing" if ok else "failing" if ok is False else "registered")
+        return f"{ex} · new files: {ledger.get('added', 0)} · {chk}"
+
+    def _milestone(self, rnd: int, max_rounds: int, ledger: Optional[dict]) -> str:
+        """Once at 1/4, 1/2 and 3/4 of the round budget: the same measured
+        facts as a block of their own, so they are not one more clause on a
+        line the model has learned to skip. Facts only - a "state what is
+        PROVEN" request every 15 rounds was ignored 3/3 times (v9)."""
+        if not max_rounds or not ledger:
+            return ""
+        due = [m for m in self.MILESTONES if rnd >= m * max_rounds and m not in self._milestones]
+        if not due:
+            return ""
+        self._milestones.update(due)
+        m = max(due)
+        n = ledger.get("existing", 0)
+        lines = [f"[PROGRESS CHECK — measured by the harness at {int(m * 100)}% of the "
+                 f"round budget: round {rnd} of {max_rounds}, {max_rounds - rnd} left]",
+                 (f"- Files that existed at the start and have changed: {n}"
+                  + (f" (last change in round {ledger.get('existing_round')})" if n else
+                     " (none in any round so far)")),
+                 f"- New files created: {ledger.get('added', 0)}"]
+        if ledger.get("check"):
+            ok = ledger.get("check_ok")
+            lines.append("- Registered check: " + ("passing" if ok else "failing" if ok is False
+                                                    else "registered, not run yet"))
+        else:
+            lines.append("- Registered check (set_check): none")
+        reread = sorted(((len(r), p) for p, r in self._reads.items() if len(r) >= 3),
+                        reverse=True)[:3]
+        if reread:
+            lines.append("- Files read in 3 or more different rounds: " + ", ".join(
+                f"{self._read_names.get(p, p)} ({c}x)" for c, p in reread))
+        return "\n".join(lines)
 
     def _auto_rerun(self, rnd: int, run: Callable) -> List[str]:
         if not self.dirty:

@@ -57,6 +57,11 @@ class Score:
     tree: str
     commit: str = ""
     changed: int = 0
+    # Of `changed`: files that existed when the run started (changed or
+    # deleted) vs files created since. Scratch scripts are all "new"; the
+    # work a task asks for usually changes existing files.
+    existing: List[str] = field(default_factory=list)
+    added: int = 0
     damaged: List[Tuple[str, str]] = field(default_factory=list)
     new_bad: List[Tuple[str, str]] = field(default_factory=list)
     check_id: str = ""
@@ -126,6 +131,7 @@ class Scoreboard:
         self.last: Optional[Score] = None
         self._problems: dict = {}
         self._held = False
+        self.existing_round = 0   # last round the set of changed existing files changed
         try:
             self._init()
         except Exception as e:  # noqa: BLE001  never break a run
@@ -225,6 +231,10 @@ class Scoreboard:
         s = Score(round=rnd, tree=tree)
         for st, osha, nsha, path in self._diff(self.base.tree, tree):
             s.changed += 1
+            if st == "A":
+                s.added += 1
+            else:
+                s.existing.append(path)
             if st == "D" or not file_integrity.known(path):
                 continue
             cur = self._problem(nsha, path)
@@ -252,8 +262,21 @@ class Scoreboard:
         if c >= 0:
             s.commit = self._commit(s.tree, f"round_{s.round}")
             self.best = s
+        if set(s.existing) != set(self.last.existing):
+            self.existing_round = s.round
         self.last = s
         return c
+
+    def ledger(self) -> Optional[dict]:
+        """Measured state of the work for the progress line (agent_assist):
+        files that existed at the start and changed, files created, the
+        registered check and its last result. None when off."""
+        if not self.enabled or self.last is None:
+            return None
+        s = self.last
+        return {"existing": len(s.existing), "existing_round": self.existing_round,
+                "added": s.added, "check": bool(self.check_cmd),
+                "check_ok": s.check_ok if self.check_cmd else None}
 
     def _render(self, s: Score, c: int, head: str) -> str:
         lines = [head]
@@ -264,7 +287,8 @@ class Scoreboard:
                 lines += ["    " + l for l in s.check_tail]
         else:
             lines.append("No check command registered (set_check).")
-        lines.append(f"Files changed since the start: {s.changed}. "
+        lines.append(f"Files changed since the start: {s.changed} ({len(s.existing)} that "
+                     f"existed at the start, {s.added} new). "
                      f"Damaged (parsed as their file type before, do not now): {len(s.damaged)}")
         for path, why in s.damaged[:self.SHOW_DAMAGED]:
             lines.append(f"  - {path}: {why}")

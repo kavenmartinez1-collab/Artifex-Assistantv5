@@ -71,6 +71,9 @@ AGENT_NATIVE_TOOLS = [
     _fn("web_read", "Read a web page or PDF: a result number from web_search, or a URL. "
         "For a long PDF, add #page=N or #search=term to the URL to jump to that part.",
         {"ref": _S}, ["ref"]),
+    _fn("note", "Pin a fact, finding or plan step for yourself. Older rounds get "
+        "summarized when the context fills up; pinned notes are kept word for word.",
+        {"text": _S}, ["text"]),
     _fn(FINISH_TOOL, "Call when the goal is fully done (or you are blocked), "
         "with a short summary for the user.",
         {"summary": _S}, ["summary"]),
@@ -245,6 +248,11 @@ def call_to_action(call):
             return None, "web_read: missing ref", None
         ref = str(ref).strip()
         return AgentAction("web_read", ref, f"web_read: {ref}"), None, None
+    if name == "note":
+        text = str(a.get("text") or a.get("note") or "").strip()
+        if not text:
+            return None, "note: missing text", None
+        return AgentAction("note", text, f"note: {text[:60]}"), None, None
     if name == "set_check":
         cmd = a.get("command") or a.get("cmd")
         if not str(cmd or "").strip():
