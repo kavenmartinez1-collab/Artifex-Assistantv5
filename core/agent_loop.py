@@ -35,7 +35,7 @@ from core.sandbox.approvals import ApprovalMemory
 from core.sandbox.circuit_breaker import CircuitBreaker
 from core.sandbox.human_gate import GateState
 from tools.agent_tools import (
-    extract_agent_actions, run_agent_action, detect_done,
+    AgentAction, extract_agent_actions, run_agent_action, detect_done,
     MAX_AGENT_ROUNDS, git_commit_edit, git_revert_last, set_cancel_check,
 )
 from tools.tool_cache import maybe_cache_output, update_session_map
@@ -180,6 +180,11 @@ class RunConfig:
     # Facts only - no note asks the model for anything.
     assist: bool = True
     progress_notes: bool = True
+    # core/scoreboard.py: after every round that changes files, check that
+    # changed files still parse as their type and run the check command the
+    # model registered (set_check); keep the best-scoring version and hand it
+    # in at the end of an unattended run. Off in interactive sessions.
+    scoreboard: bool = True
     # "auto": before the loop, the model writes a short step plan
     # (core/agent_plan.py); a plan of 2+ steps runs each step in a FRESH
     # context holding only the goal, the plan and the earlier steps'
@@ -352,6 +357,7 @@ class AgentRunner:
     # Class defaults for runners built without __init__ (tests); see __init__.
     _compact_hold = 0
     _assist = None
+    _score = None
     _last_active = None
     _last_gen_kwargs: dict = {}
 
@@ -482,6 +488,7 @@ class AgentRunner:
                 self._repo_map = self._build_repo_map() if self.config.repo_map else ""
             if not (session and self._assist is not None):
                 self._assist = self._new_assist()
+            self._score = self._new_scoreboard()
         self._round = 0
         self._done_holds = 0
         self.goal = goal or ""
@@ -716,6 +723,15 @@ class AgentRunner:
                     outputs.append(f"[note] pinned ({len(self._notes)} notes kept "
                                    "across compaction)")
                     continue
+                if action.type in ("set_check", "restore_best"):
+                    # Harness tools (core/scoreboard.py). The check command
+                    # itself runs through check_policy like any action.
+                    self.emit(AgentEvent("action_started", action=action, round=rnd))
+                    out = self._score_action(action, rnd)
+                    self.emit(AgentEvent("action_result", action=action, success=True,
+                                         output=out, round=rnd))
+                    outputs.append(f"[{action.type}] `{action.display}`:\n{out}")
+                    continue
 
                 decision = check_policy(action.type, action.content)
                 self.emit(AgentEvent("action_proposed", action=action,
@@ -875,6 +891,7 @@ class AgentRunner:
                     outputs.append(check)
                     if "IMPORT BROKEN" in check or "REGRESSIONS" in check:
                         deferred_done_ok = False
+            outputs.extend(self._score_after_round(rnd))
             outputs.extend(self._assist_after_round(rnd, round_edits))
 
             # Human gate checkpoint (round interval / action cap / risk budget).
@@ -1002,7 +1019,7 @@ class AgentRunner:
                                                   interactive=True)
             else:
                 content = build_autonomous_prompt(base, self.goal, repo_map=self._repo_map)
-        content += self._limits_note()
+        content += self._limits_note() + self._scoreboard_note()
         if history and history[0].get("role") == "system":
             history[0]["content"] = content
         else:
@@ -1028,6 +1045,17 @@ class AgentRunner:
             note += f" or {self.config.wall_clock_s / 60:.0f} minutes, whichever comes first"
         return note + (". Each round's tool results end with a [PROGRESS] line saying which "
                        "round just finished and which round your next reply will be.")
+
+    def _scoreboard_note(self) -> str:
+        """One paragraph in the system prompt when the scoreboard runs."""
+        if self._score is None or not self._score.enabled or not self.config.framing:
+            return ""
+        return ("\n\nScoreboard: after every round that changes files, the harness checks that "
+                "each changed file still parses as its file type and runs your check command, "
+                "and reports both in a [SCOREBOARD] section. Register the check with set_check "
+                "(the project's tests, or a checker script you write that exits 0 only when the "
+                "work is right). The harness keeps the best-scoring version of the files; when "
+                "the run ends, that version is what gets handed in.")
 
     def _engine_ctx(self) -> int:
         try:
@@ -1400,6 +1428,60 @@ class AgentRunner:
                              output=out or "", round=self._round))
         return ok, out or ""
 
+    # -- scoreboard (core/scoreboard.py) ---------------------------------------
+
+    def _new_scoreboard(self):
+        import os
+        if (not self.config.scoreboard or self.config.interactive
+                or os.environ.get("ARTIFEX_SCOREBOARD", "1") == "0"):
+            return None
+        try:
+            from core.scoreboard import Scoreboard
+            sb = Scoreboard(os.getcwd(), self._score_run)
+            return sb if sb.enabled else None
+        except Exception as e:  # a helper must never break the run
+            _log.warning("scoreboard unavailable: %s", e)
+            return None
+
+    def _score_run(self, cmd: str):
+        """Run the registered check: same policy check as any action."""
+        action = AgentAction("shell", cmd, f"check: {cmd[:72]}")
+        decision = check_policy(action.type, action.content)
+        if not decision.allowed:
+            return False, f"[check not run: {decision.reason}]"
+        self.emit(AgentEvent("score_check", action=action, round=self._round))
+        set_cancel_check(lambda: self.control.stop_requested)
+        try:
+            ok, out = run_agent_action(action, policy_check=False)
+        except Exception as e:  # noqa: BLE001
+            ok, out = False, f"ERROR: {e}"
+        finally:
+            set_cancel_check(None)
+        return ok, out or ""
+
+    def _score_action(self, action, rnd) -> str:
+        if self._score is None:
+            return "[SCOREBOARD] not available in this run."
+        try:
+            if action.type == "set_check":
+                return self._score.set_check(action.content, rnd)
+            return self._score.restore_best(rnd)
+        except Exception as e:  # noqa: BLE001
+            _log.warning("scoreboard %s failed: %s", action.type, e)
+            return f"[SCOREBOARD] {action.type} failed: {e}"
+
+    def _score_after_round(self, rnd) -> List[str]:
+        if self._score is None:
+            return []
+        try:
+            notes = self._score.after_round(rnd)
+        except Exception as e:  # noqa: BLE001
+            _log.warning("scoreboard after_round failed: %s", e)
+            return []
+        for n in notes:
+            self.emit(AgentEvent("scoreboard", text=n, round=rnd))
+        return notes
+
     def _assist_after_round(self, rnd, round_edits) -> List[str]:
         if self._assist is None:
             return []
@@ -1667,8 +1749,8 @@ class AgentRunner:
         self._last_calls = []
         gen_kwargs = self._engine_gen_kwargs(think_on)
         if self._native:
-            from core.native_agent_tools import AGENT_NATIVE_TOOLS
-            gen_kwargs["tools"] = AGENT_NATIVE_TOOLS
+            from core.native_agent_tools import agent_native_tools
+            gen_kwargs["tools"] = agent_native_tools(include_score=self._score is not None)
         try:
             resp = self.engine.generate_streaming(
                 active, max_tokens=self.config.max_tokens,
@@ -1805,6 +1887,16 @@ class AgentRunner:
     def _hold_done(self) -> str:
         """Before accepting @done: re-check every file the run edited. Returns
         a message that sends the model back to work, or '' to accept."""
+        if self._score is not None:
+            try:
+                held = self._score.hold_done()
+            except Exception as e:  # noqa: BLE001
+                _log.warning("scoreboard hold failed: %s", e)
+                held = ""
+            if held:
+                self.emit(AgentEvent("scoreboard", text=held, round=self._round,
+                                     reason="done held back"))
+                return held
         v = self._verifier
         if v is None or not v.edited or self._done_holds >= self.config.verify_done_retries:
             return ""
@@ -1988,6 +2080,21 @@ class AgentRunner:
                 and (time.monotonic() - self._t0) >= self.config.wall_clock_s)
 
     def _finish(self, status: str, history: list, summary: str = "") -> RunResult:
+        if self._score is not None:
+            # Hand in the best-scoring files. Not after a user stop: whoever
+            # stopped the run may want to look at the files as they are.
+            sb, self._score = self._score, None
+            try:
+                note = "" if status == "stopped:user" else sb.finalize()
+            except Exception as e:  # noqa: BLE001
+                _log.warning("scoreboard finalize failed: %s", e)
+                note = ""
+            finally:
+                sb.close()
+            if note:
+                self.emit(AgentEvent("scoreboard", text=note, round=self._round,
+                                     reason="best version handed in"))
+                summary = f"{summary}\n\n{note}" if summary else note
         return RunResult(status=status, rounds=self._round,
                          actions_run=self._actions_run, summary=summary,
                          history=history)

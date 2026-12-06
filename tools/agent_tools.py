@@ -1045,6 +1045,14 @@ def extract_agent_actions(response):
         if text:
             found.append((m.start(), AgentAction("note", text, f"note: {text[:60]}")))
 
+    # --- Scoreboard (core/scoreboard.py): @set_check("cmd"), @restore_best() ---
+    for m in re.finditer(r'(?m)^\s*@set_check\(\s*(["\'])(.+?)\1\s*\)\s*$', marker_text, re.S):
+        cmd = m.group(2).strip()
+        if cmd:
+            found.append((m.start(), AgentAction("set_check", cmd, f"set_check: {cmd[:72]}")))
+    for m in re.finditer(r'(?m)^\s*@restore_best\(\s*\)\s*$', marker_text):
+        found.append((m.start(), AgentAction("restore_best", "", "restore_best")))
+
     # --- Native JSON tool calls: <tool_call>{"name": ...}</tool_call> ---
     found.extend(_extract_json_tool_calls(response))
 

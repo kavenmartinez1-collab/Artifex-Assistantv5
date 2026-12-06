@@ -12,6 +12,10 @@ from unittest.mock import patch, MagicMock
 import pytest
 
 
+# core/scoreboard.py snapshots the run's folder (here: the repo) for every
+# agent run; the loop tests turn it on where they test it.
+os.environ.setdefault("ARTIFEX_SCOREBOARD", "0")
+
 # Ensure project root is on sys.path
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:

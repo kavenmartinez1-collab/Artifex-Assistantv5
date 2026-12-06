@@ -76,6 +76,31 @@ AGENT_NATIVE_TOOLS = [
         {"summary": _S}, ["summary"]),
 ]
 
+
+# core/scoreboard.py: the model names its own check once; the harness runs it
+# after every round that changes files and keeps the best-scoring files.
+SCORE_NATIVE_TOOLS = [
+    _fn("set_check", "Register the command that checks your work: the project's "
+        "tests or a checker script you wrote, exiting 0 only when the work is "
+        "right. The harness then runs it after every round that changes files, "
+        "reports the result in a [SCOREBOARD] section, and keeps the best-scoring "
+        "version of the files, which is what gets handed in at the end. Call it "
+        "again to replace the command.",
+        {"command": dict(_S, description="Shell command, run in the workspace.")},
+        ["command"]),
+    _fn("restore_best", "Put the files back to the best-scoring version the "
+        "scoreboard saved (files you created later are left alone).", {}, []),
+]
+
+
+def agent_native_tools(include_score: bool = False):
+    """The native tool list for an agent run. `finish` stays last, where the
+    dispatch and the chat template expect it."""
+    if not include_score:
+        return AGENT_NATIVE_TOOLS
+    return AGENT_NATIVE_TOOLS[:-1] + SCORE_NATIVE_TOOLS + AGENT_NATIVE_TOOLS[-1:]
+
+
 NATIVE_AGENT_PREAMBLE = """\
 You are Artifex, an agent working on the user's own Windows PC in a loop, not a chat.
 - Use the provided tools to do the work. Each tool call really runs, and its
@@ -220,6 +245,14 @@ def call_to_action(call):
             return None, "web_read: missing ref", None
         ref = str(ref).strip()
         return AgentAction("web_read", ref, f"web_read: {ref}"), None, None
+    if name == "set_check":
+        cmd = a.get("command") or a.get("cmd")
+        if not str(cmd or "").strip():
+            return None, "set_check: missing command", None
+        cmd = str(cmd).strip()
+        return AgentAction("set_check", cmd, f"set_check: {cmd[:72]}"), None, None
+    if name == "restore_best":
+        return AgentAction("restore_best", "", "restore_best"), None, None
     known = ", ".join(t["function"]["name"] for t in AGENT_NATIVE_TOOLS)
     return None, f"unknown tool {name!r}; available: {known}", None
 
