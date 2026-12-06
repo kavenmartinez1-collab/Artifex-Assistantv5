@@ -100,7 +100,8 @@
           "min_p": 0.0,
           "presence_penalty": 1.5,
           "_source": "Qwen3.5 small models, non-thinking recommendation. Measured 2026-11-23 (CPU, b12651): tool bench 27/27 at presence 0 and 1.5; long answers 1.9% -> 0% repeated text at 1.5."
-        }
+        },
+        "keep_reasoning": true
       },
       "mmproj": {
         "repo": "unsloth/Qwen3.5-2B-GGUF",
@@ -142,6 +143,9 @@
         "file": "mmproj-Qwen_Qwen3.5-9B-f16.gguf",
         "size": 918165952,
         "sha256": "97f420245a85ce129bb764e86a5e21e27d782fe6d6056c6839b9c5fdb8f38289"
+      },
+      "engine": {
+        "keep_reasoning": true
       }
     },
     {
@@ -175,6 +179,9 @@
         "file": "mmproj-Qwen3.8-27B-f16.gguf",
         "size": 927607008,
         "sha256": "cb0a71fe9b84af2552fc6260acf8e9773a29d115c683aba01c72a7ac537b212b"
+      },
+      "engine": {
+        "keep_reasoning": true
       }
     },
     {
@@ -214,7 +221,8 @@
           "top_p": 1.0,
           "min_p": 0.0,
           "_source": "Inkling 2 release defaults (GGUF general.sampling.*); Artifex's balanced preset made it loop (2026-11-21)"
-        }
+        },
+        "keep_reasoning": true
       },
       "mmproj": {
         "repo": "ggml-org/Inkling-2-Mini-GGUF",

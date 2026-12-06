@@ -300,6 +300,16 @@ class LlamaCppEngine(BaseEngine):
         # it lacks goes to the nearest one up (medium -> high), and a
         # thinking-off request on a reasoning_always entry asks for "off".
         self._reasoning_levels = [str(x).lower() for x in model_config.get("reasoning_levels") or []]
+        # Entry key "keep_reasoning": the chat template renders earlier
+        # turns' reasoning_content, so the agent loop sends each round's
+        # thinking back with its turn (RunConfig.keep_reasoning_chars).
+        # Qwen3.5/3.6, LFM3: every turn after the last user message (= an
+        # agent run's tool chain); Qwen4, Qwen3.8: every turn, with an EMPTY
+        # think block where it is missing; Inkling 2: wherever it is sent.
+        # Gemma 4's template ignores it. Measured on llama-server b12973
+        # (Qwen4): reasoning_content in a request message is rendered in
+        # place; Strata's frontend passes it to the template too.
+        self.keep_reasoning = bool(model_config.get("keep_reasoning"))
         # Entry key "sampling": the sampler settings the model's release
         # recommends (e.g. Inkling 2: temp 1.0, top_k 50, top_p 1.0, min_p 0).
         # They override the caller's preset on every request, chat and agent

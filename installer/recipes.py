@@ -392,7 +392,7 @@ def find_existing(model: dict, search_dirs) -> str:
 # the two in step); anything else in "engine" is refused, so a catalog typo
 # can't silently write a setting the app never reads.
 ENGINE_KEYS = ("port", "health_timeout", "sampling", "reasoning_effort", "reasoning_always",
-               "reasoning_levels", "native_tools", "coexists_with_orpheus")
+               "reasoning_levels", "keep_reasoning", "native_tools", "coexists_with_orpheus")
 
 
 def engine_settings(m: dict) -> dict:

@@ -304,6 +304,11 @@ def _message_text_for_count(msg):
     never fired and the prompt overflowed the window (2026-11-04).
     """
     text = _flatten_for_count(msg.get("content"))
+    # Thinking sent back with its turn (RunConfig.keep_reasoning_chars) is
+    # rendered into the prompt by the chat template, so it costs tokens too.
+    reasoning = msg.get("reasoning_content")
+    if isinstance(reasoning, str) and reasoning:
+        text = reasoning + ("\n" + text if text else "")
     calls = msg.get("tool_calls")
     if not calls:
         return text

@@ -89,6 +89,13 @@ class AgentEvent:
 # hosts can show "Thought for 12s" after the round. Head and tail are kept.
 THINK_KEEP_CHARS = 6000
 
+# Chars of one round's thinking sent back with its turn on a model entry
+# with "keep_reasoning" (RunConfig.keep_reasoning_chars). In a Qwen4
+# agent bench a typical thought was ~1K chars, the long ones 25-55K; 12K
+# (~3K tokens) keeps all of the typical ones and the start + decision of
+# the long ones.
+KEEP_REASONING_CHARS = 12000
+
 
 @dataclass
 class RunConfig:
@@ -124,6 +131,17 @@ class RunConfig:
     # completion budget, not less reasoning. Set False to let such a round
     # fail instead of trading away the think block.
     empty_round_no_think: bool = True
+    # Send each round's thinking back with its assistant turn
+    # (reasoning_content), at most this many chars per round (head and tail
+    # kept); 0 = drop it. None = ask the engine: KEEP_REASONING_CHARS when
+    # its model entry sets "keep_reasoning", else 0. The Qwen3.5+ / LFM3 /
+    # Inkling 2 templates render it in place (an agent run is one long tool
+    # chain), and Qwen4 / Qwen3.8 render an EMPTY think block on every
+    # earlier turn without it. Qwen4-35B-A3B's model card evaluates agents
+    # with "reasoning passed back between turns". Old turns are never re-cut, so the prompt cache stays
+    # valid; compaction removes them like any other message (the token count
+    # includes them).
+    keep_reasoning_chars: Optional[int] = None
     always_confirm_types: tuple = ("edit_file", "download")  # GUIDED always asks
     auto_approve_max_risk: str = "LOW"                       # GUIDED auto-runs <= this
     framing: bool = True   # wrap the prompt with the autonomous preamble + GOAL
@@ -392,6 +410,7 @@ class AgentRunner:
         # step starts from a fresh history and would otherwise never see it).
         self._steer_log: List[str] = []
         self._round_thinking = ("", 0.0)   # (text, seconds) of the last round
+        self._round_reasoning = ""         # the last round's full think text
         # Web text has entered this run (search / web_read / download): from
         # the next round on FULL_AUTO asks before running code (the rest of
         # the round that fetched it was written before the text came back).
@@ -519,15 +538,18 @@ class AgentRunner:
                 # "done" (empty resp with no actions would read as one).
                 return self._finish(f"stopped:error:{self._gen_error}", history)
             calls = self._last_calls if self._native else []
+            turn = {"role": "assistant", "content": resp}
+            kept = self._kept_reasoning()
+            if kept:
+                turn["reasoning_content"] = kept
             if calls:
                 call_ids = [c.get("id") or f"call_{rnd}_{i}" for i, c in enumerate(calls)]
-                history.append({"role": "assistant", "content": resp, "tool_calls": [
+                turn["tool_calls"] = [
                     {"id": call_ids[i], "type": "function",
                      "function": {"name": c.get("name", ""),
                                   "arguments": c.get("arguments") or "{}"}}
-                    for i, c in enumerate(calls)]})
-            else:
-                history.append({"role": "assistant", "content": resp})
+                    for i, c in enumerate(calls)]
+            history.append(turn)
             if self.km:
                 self._safe(lambda: self.km.add_from_ai_response(resp))
             think_text, think_s = self._round_thinking
@@ -1543,6 +1565,27 @@ class AgentRunner:
         # Even without a fold, the scaled pre-flight trims to fit.
         return self._active_messages(history)
 
+    def _kept_reasoning(self) -> str:
+        """The last round's thinking as it goes back into history, or "".
+
+        Capped at keep_reasoning_chars with the head and the tail kept: the
+        tail is where the model settles on what to do next."""
+        cap = self.config.keep_reasoning_chars
+        if cap is None:
+            # Read per round: a later turn may run on a swapped-in engine.
+            cap = (KEEP_REASONING_CHARS
+                   if getattr(self.engine, "keep_reasoning", False) is True else 0)
+        cap = int(cap or 0)
+        text = (self._round_reasoning or "").strip()
+        if cap <= 0 or not text:
+            return ""
+        if len(text) <= cap:
+            return text
+        mark = "\n[... earlier thinking shortened ...]\n"
+        head = cap // 4
+        tail = max(cap - head - len(mark), 0)
+        return text[:head] + mark + (text[-tail:] if tail else "")
+
     def _generate(self, active) -> str:
         from core.inference import ThinkFilter
         self._gen_error = ""
@@ -1551,6 +1594,7 @@ class AgentRunner:
         think: List[str] = []
         think_t = [0.0, 0.0]     # first / last thinking token (monotonic)
         self._round_thinking = ("", 0.0)
+        self._round_reasoning = ""
         self._round_stats = {}
         # Set once the stream is over, so the filter's final flush can hand
         # over the few characters it was still holding after an interrupt
@@ -1575,6 +1619,7 @@ class AgentRunner:
 
         def keep_thinking():
             text = "".join(think).strip()
+            self._round_reasoning = text
             if len(text) > THINK_KEEP_CHARS:
                 head = THINK_KEEP_CHARS // 3
                 text = (text[:head] + "\n[... thinking shortened ...]\n"
