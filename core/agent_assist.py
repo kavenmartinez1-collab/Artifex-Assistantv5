@@ -141,7 +141,14 @@ class RunAssist:
         self._read_names: Dict[str, str] = {}    # normalized path -> path as the model wrote it
         self._milestones: set = set()
 
-    # ── paths ────────────────────────────────────────────────────────────────
+    def new_turn(self) -> None:
+        """An interactive session's next turn: round numbers start at 1 again,
+        so the round-numbered read history and the milestone blocks reset."""
+        self._reads.clear()
+        self._read_names.clear()
+        self._milestones.clear()
+
+    # ── paths────────────────────────────────────────────────────────────────
 
     def _abs(self, p: str) -> str:
         p = (p or "").strip().strip("\"'")

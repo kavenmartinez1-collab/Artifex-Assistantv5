@@ -305,8 +305,10 @@ def test_system_prompt_states_the_round_limit():
     cfg = RunConfig(autonomy=AutonomyLevel.FULL_AUTO, max_rounds=60, wall_clock_s=10800)
     AgentRunner(Eng(1.0), build_system_prompt=lambda: "sys", config=cfg).run("Hi", [])
     assert "stops after 60 rounds" in seen[0] and "180 minutes" in seen[0]
+    # Interactive: the cap counts per turn, and the note says so.
     cfg = RunConfig(autonomy=AutonomyLevel.FULL_AUTO, max_rounds=60, interactive=True)
-    assert AgentRunner(Eng(1.0), build_system_prompt=lambda: "sys", config=cfg)._limits_note() == ""
+    note = AgentRunner(Eng(1.0), build_system_prompt=lambda: "sys", config=cfg)._limits_note()
+    assert "each of your turns stops after 60 rounds" in note and "minutes" not in note
 
 
 def test_small_history_kept_whole():

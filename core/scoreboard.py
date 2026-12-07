@@ -120,9 +120,13 @@ class Scoreboard:
     SHOW_DAMAGED = 6
     TAIL_LINES = 8
 
-    def __init__(self, cwd: str, run_check: Callable[[str], Tuple[bool, str]]):
+    def __init__(self, cwd: str, run_check: Callable[[str], Tuple[bool, str]], *,
+                 hand_in: bool = True):
         self.root = os.path.abspath(cwd)
         self.run_check = run_check
+        # False (interactive turns): finalize() only reports a better earlier
+        # version; restore_best, which the model calls itself, still works.
+        self.hand_in = hand_in
         self.enabled = False
         self.check_cmd = ""
         self.gitdir = ""
@@ -298,7 +302,10 @@ class Scoreboard:
             lines.append("New files that do not parse as their type: " + "; ".join(
                 f"{p}: {w}" for p, w in s.new_bad[:3]))
         b = self.best
-        if c < 0:
+        if c < 0 and not self.hand_in:
+            lines.append(f"This round scores WORSE than round {b.round} ({b.describe()}). "
+                         f"restore_best goes back to round {b.round}'s files.")
+        elif c < 0:
             lines.append(f"This round scores WORSE than round {b.round} ({b.describe()}). Unless "
                          f"a later round beats it, the harness restores round {b.round}'s files "
                          f"when the run ends. restore_best goes back to them now.")
@@ -372,6 +379,11 @@ class Scoreboard:
         if _cmp(b, s) <= 0:
             return ""
         self._held = True
+        if not self.hand_in:
+            return (f"[SCOREBOARD — not done yet] Your current files score worse "
+                    f"({s.describe()}) than round {b.round}'s ({b.describe()}). Improve on "
+                    f"them, call restore_best, or call finish again to keep the files as "
+                    f"they are.")
         return (f"[SCOREBOARD — not done yet] Your current files score worse ({s.describe()}) "
                 f"than round {b.round}'s ({b.describe()}). If you finish now, the harness hands "
                 f"in round {b.round}'s files instead. Improve on them, call restore_best, or "
@@ -390,6 +402,10 @@ class Scoreboard:
             b = self.best
             if _cmp(b, s) <= 0:
                 return ""
+            if not self.hand_in:
+                return (f"[SCOREBOARD] The files as they are now score worse ({s.describe()}) "
+                        f"than they did after round {b.round} ({b.describe()}). They were "
+                        f"left as they are.")
             restored, left = self._restore(b.tree, tree)
             note = (f"[SCOREBOARD] The final files scored worse ({s.describe()}) than round "
                     f"{b.round}'s ({b.describe()}), so the harness restored round {b.round}'s "

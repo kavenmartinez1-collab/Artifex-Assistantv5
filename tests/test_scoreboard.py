@@ -128,6 +128,25 @@ def test_scoreboard_flags_damage_and_hands_in_best(ws):
     assert not sb.gitdir and not sb.enabled             # private git dir removed
 
 
+def test_interactive_scoreboard_never_writes_back(ws):
+    """hand_in=False (interactive turns): it measures and holds done once,
+    but the end of a turn reports a better earlier version instead of
+    restoring it; the user may be working in the same folder."""
+    sb = Scoreboard(str(ws), _checker(ws), hand_in=False)
+    sb.set_check("python check.py", 1)
+    (ws / "answer.txt").write_text("right", encoding="utf-8")
+    sb.after_round(2)
+    (ws / "answer.txt").write_text("changed by the user", encoding="utf-8")
+    note = sb.after_round(3)[0]
+    assert "WORSE than round 2" in note and "when the run ends" not in note
+    held = sb.hold_done()
+    assert "not done yet" in held and "hands in" not in held
+    final = sb.finalize()
+    assert "left as they are" in final and "restored" not in final
+    assert (ws / "answer.txt").read_text(encoding="utf-8") == "changed by the user"
+    assert not sb.gitdir and not sb.enabled
+
+
 def test_damage_needs_a_valid_original(ws):
     (ws / "data.json").write_text("{broken", encoding="utf-8")
     sb = Scoreboard(str(ws), lambda c: (True, ""))

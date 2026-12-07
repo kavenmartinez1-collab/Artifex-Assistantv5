@@ -488,6 +488,8 @@ class AgentRunner:
                 self._repo_map = self._build_repo_map() if self.config.repo_map else ""
             if not (session and self._assist is not None):
                 self._assist = self._new_assist()
+            else:
+                self._safe(self._assist.new_turn)
             self._score = self._new_scoreboard()
         self._round = 0
         self._done_holds = 0
@@ -1031,15 +1033,19 @@ class AgentRunner:
         Without it the model cannot plan to a deadline: a planning run
         (2026-12-05, Qwen4 v47p) kept verifying until its 60 rounds ran out
         and never wrote the plan it was asked for. A round counter rides on
-        each round's tool feedback (core/agent_assist.py). Facts only; off in
-        interactive sessions, which have no fixed budget per turn."""
-        if (self.config.interactive or not self.config.framing
-                or not self.config.progress_notes or not self.config.assist):
+        each round's tool feedback (core/agent_assist.py). Facts only.
+
+        Interactive sessions get it too: the round cap counts per turn
+        (run_turn), and the counter with the measured ledger is what took a
+        160-round bench run from 10/18 to 18/18 (2026-12-06, Qwen4 v53)."""
+        if (not self.config.framing or not self.config.progress_notes
+                or not self.config.assist):
             return ""
         rounds = getattr(self, "_max_rounds", 0) or self.config.max_rounds
         if not rounds:
             return ""
-        note = (f"\n\nLimits: this session stops after {rounds} rounds (a round is one "
+        what = "each of your turns" if self.config.interactive else "this session"
+        note = (f"\n\nLimits: {what} stops after {rounds} rounds (a round is one "
                 "reply with its tool calls)")
         if self.config.wall_clock_s:
             note += f" or {self.config.wall_clock_s / 60:.0f} minutes, whichever comes first"
@@ -1050,12 +1056,13 @@ class AgentRunner:
         """One paragraph in the system prompt when the scoreboard runs."""
         if self._score is None or not self._score.enabled or not self.config.framing:
             return ""
+        end = ("restore_best goes back to it." if self.config.interactive else
+               "when the run ends, that version is what gets handed in.")
         return ("\n\nScoreboard: after every round that changes files, the harness checks that "
                 "each changed file still parses as its file type and runs your check command, "
                 "and reports both in a [SCOREBOARD] section. Register the check with set_check "
                 "(the project's tests, or a checker script you write that exits 0 only when the "
-                "work is right). The harness keeps the best-scoring version of the files; when "
-                "the run ends, that version is what gets handed in.")
+                "work is right). The harness keeps the best-scoring version of the files; " + end)
 
     def _engine_ctx(self) -> int:
         try:
@@ -1432,12 +1439,15 @@ class AgentRunner:
 
     def _new_scoreboard(self):
         import os
-        if (not self.config.scoreboard or self.config.interactive
+        # Interactive turns measure too, but never write files back at the
+        # end of a turn: the user may be working in the same folder.
+        if (not self.config.scoreboard
                 or os.environ.get("ARTIFEX_SCOREBOARD", "1") == "0"):
             return None
         try:
             from core.scoreboard import Scoreboard
-            sb = Scoreboard(os.getcwd(), self._score_run)
+            sb = Scoreboard(os.getcwd(), self._score_run,
+                            hand_in=not self.config.interactive)
             return sb if sb.enabled else None
         except Exception as e:  # a helper must never break the run
             _log.warning("scoreboard unavailable: %s", e)
@@ -1492,7 +1502,6 @@ class AgentRunner:
                 max_rounds=getattr(self, "_max_rounds", 0) or self.config.max_rounds,
                 minutes_used=used,
                 minutes_total=self.config.wall_clock_s / 60,
-                progress=not self.config.interactive,
                 ledger=self._score_ledger())
         except Exception as e:  # noqa: BLE001
             _log.warning("assist after_round failed: %s", e)

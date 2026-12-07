@@ -87,8 +87,8 @@ SCORE_NATIVE_TOOLS = [
         "tests or a checker script you wrote, exiting 0 only when the work is "
         "right. The harness then runs it after every round that changes files, "
         "reports the result in a [SCOREBOARD] section, and keeps the best-scoring "
-        "version of the files, which is what gets handed in at the end. Call it "
-        "again to replace the command.",
+        "version of the files (the system prompt says what happens to it at the "
+        "end). Call it again to replace the command.",
         {"command": dict(_S, description="Shell command, run in the workspace.")},
         ["command"]),
     _fn("restore_best", "Put the files back to the best-scoring version the "
