@@ -4,6 +4,7 @@ Provides drag-drop, image viewer, audio/video player, mic recorder,
 and rich chat bubbles with inline media.
 """
 
+import math
 import os
 import platform
 import subprocess
@@ -22,11 +23,11 @@ def _open_file_externally(path: str):
         subprocess.Popen(["xdg-open", path])
 
 from PyQt6.QtCore import Qt, pyqtSignal, QUrl, QSize, QTimer
-from PyQt6.QtGui import QPixmap, QImage, QPainter, QColor, QFont
+from PyQt6.QtGui import QPixmap, QImage, QPainter, QColor, QFont, QTextOption
 from PyQt6.QtWidgets import (
     QFrame, QLabel, QVBoxLayout, QHBoxLayout, QWidget,
     QScrollArea, QPushButton, QSlider, QSizePolicy, QFileDialog,
-    QDialog, QPlainTextEdit,
+    QDialog, QPlainTextEdit, QTextEdit,
 )
 
 
@@ -44,6 +45,124 @@ from PyQt6.QtWidgets import (
 # QLabel with word wrap sidesteps all three: it has no internal viewport,
 # no QTextDocument signal storms, and auto-sizes to its wrapped content
 # via the parent layout. Selectable text gives users copy/paste back.
+#
+# But a QLabel can't break a word: one long URL or path, or a markdown code
+# block (which doesn't wrap at all), made the label - and so the whole chat -
+# wider than the window, and with the horizontal scrollbar hidden the rest of
+# every line was off screen. WrapText below keeps the label's way of sizing
+# (height from width, set once, never resized from a signal) and only adds a
+# document that wraps anywhere.
+
+
+class WrapText(QTextEdit):
+    """Read-only bubble text that always fits the bubble's width.
+
+    Wraps at word boundaries, or inside a word that is longer than the line
+    (URLs, paths, code). Markdown code blocks wrap too. The text itself is
+    not changed, so copying it gives the original.
+
+    Sized like a word-wrapped QLabel: hasHeightForWidth, measured on a
+    private copy of the document, so a layout query never relayouts the
+    shown one. The content is set once; no signal resizes it (see the NOTE
+    above). No scrollbars and the wheel goes to the chat, so there is no
+    inner viewport to scroll."""
+
+    def __init__(self, text: str = "", markdown: bool = False, indent: int = 0,
+                 parent=None):
+        super().__init__(parent)
+        self._indent = indent           # px, inside the document (measured with it)
+        self.setReadOnly(True)
+        self.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+            | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
+        self.setCursorWidth(0)           # selectable, but no blinking caret
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
+        self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.setStyleSheet("background: transparent; border: none; padding: 0px;")
+        policy = QSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+        self._markdown = False
+        self._measure = None
+        self._hfw = (-1, 0)
+        self.set_content(text, markdown)
+
+    def set_content(self, text: str, markdown: bool = False):
+        self._markdown = bool(markdown)
+        if self._markdown:
+            self.setMarkdown(text)
+            # Code blocks come in as non-breakable lines: let them wrap.
+            block = self.document().begin()
+            while block.isValid():
+                fmt = block.blockFormat()
+                if fmt.nonBreakableLines():
+                    fmt.setNonBreakableLines(False)
+                    cur = self.textCursor()
+                    cur.setPosition(block.position())
+                    cur.setBlockFormat(fmt)
+                block = block.next()
+        else:
+            self.setPlainText(text)
+        self.document().setDocumentMargin(2)
+        if self._indent:
+            root = self.document().rootFrame()
+            fmt = root.frameFormat()
+            fmt.setLeftMargin(self._indent)
+            root.setFrameFormat(fmt)
+        self._measure = self.document().clone(self)
+        self._measure.setDefaultTextOption(self.document().defaultTextOption())
+        self._hfw = (-1, 0)
+        self.updateGeometry()
+
+    def text(self) -> str:
+        return self.toPlainText()
+
+    def textFormat(self):
+        """QLabel-compatible: MarkdownText for a rendered reply."""
+        return Qt.TextFormat.MarkdownText if self._markdown else Qt.TextFormat.PlainText
+
+    def loadResource(self, kind, url):
+        # Never fetch images or files a reply names (QTextEdit would read
+        # local paths from disk).
+        return None
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        if width != self._hfw[0]:
+            pad = 2 * self.frameWidth()
+            self._measure.setDefaultFont(self.font())
+            self._measure.setTextWidth(max(1, width - pad))
+            self._hfw = (width, math.ceil(self._measure.size().height()) + pad)
+        return self._hfw[1]
+
+    def sizeHint(self) -> QSize:
+        width = self.width() if self.width() > 1 else 400
+        return QSize(width, self.heightForWidth(width))
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(40, 16)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # A wrong guess before the real width was known: ask again.
+        if self.height() != self.heightForWidth(self.width()):
+            self.updateGeometry()
+
+    def wheelEvent(self, event):
+        event.ignore()          # scroll the chat, not this box
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (event.Type.FontChange, event.Type.StyleChange):
+            self._hfw = (-1, 0)
+            self.updateGeometry()
 
 # Accepted file extensions
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tiff"}
@@ -539,31 +658,19 @@ class ChatBubble(QFrame):
         header.addWidget(stamp)
         self._layout.addLayout(header)
 
-    def add_text(self, text: str):
-        """Add a text block to the bubble.
+    def add_text(self, text: str, markdown: bool = False):
+        """Add a text block to the bubble: a WrapText, which grows to fit
+        its wrapped content via the parent layout like a word-wrapped label
+        and never gets wider than the bubble.
 
-        Uses a word-wrapped, selectable QLabel rather than QTextEdit so the
-        bubble grows naturally to fit its wrapped content via the parent
-        layout — no manual height calculation, no re-entrant signal storms,
-        no internal viewport to fight the outer chat scroll area.
-
-        Very large text (>8KB) is truncated for display to avoid QLabel
-        word-wrap layout stalls.
+        Very large text (>8KB) is truncated for display, and stays plain.
         """
         display = text
         if len(text) > self._MAX_LABEL_CHARS:
             remaining = len(text) - self._MAX_LABEL_CHARS
             display = text[:self._MAX_LABEL_CHARS] + f"\n\n[...{remaining:,} more characters]"
-        label = QLabel(display)
-        label.setWordWrap(True)
-        label.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse
-            | Qt.TextInteractionFlag.TextSelectableByKeyboard
-        )
-        label.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.MinimumExpanding,
-        )
+            markdown = False
+        label = WrapText(display, markdown=markdown)
         label.setProperty("class", "bubbleText")
         self._layout.addWidget(label)
         return label
@@ -625,11 +732,7 @@ class ChatBubble(QFrame):
         self._stream_widget = None
         if not text:
             return None
-        label = self.add_text(text)
-        if len(text) <= self._MAX_LABEL_CHARS:
-            label.setTextFormat(Qt.TextFormat.MarkdownText)
-            label.setOpenExternalLinks(False)
-        return label
+        return self.add_text(text, markdown=len(text) <= self._MAX_LABEL_CHARS)
 
     def append_text(self, text: str):
         """Append text to the streaming content area.
@@ -647,10 +750,10 @@ class ChatBubble(QFrame):
             self._maybe_update_stream_height()
             return
 
-        # First call: remove placeholder QLabel, create stream widget
+        # First call: remove the placeholder text block, create stream widget
         for i in range(self._layout.count() - 1, -1, -1):
             widget = self._layout.itemAt(i).widget()
-            if isinstance(widget, QLabel) and widget.wordWrap():
+            if isinstance(widget, WrapText):
                 existing = widget.text()
                 self._layout.removeWidget(widget)
                 widget.deleteLater()
@@ -965,9 +1068,33 @@ class _FoldRow(QFrame):
         self._head.setCursor(Qt.CursorShape.PointingHandCursor)
         self._head.setProperty("class", "foldHead")
         self._head.clicked.connect(self.toggle)
+        # A button's text never wraps: let the row be as narrow as the chat
+        # and shorten the line with "…" instead (the tooltip has it whole).
+        self._head.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._head_text = ""
         self._outer.addWidget(self._head)
         self._body = None
         self._open = False
+
+    def _set_head(self, text: str):
+        self._head_text = text
+        self._fit_head()
+
+    def _fit_head(self):
+        text = self._head_text
+        room = self._head.width() - 16          # the foldHead padding, and some
+        if self._head.isVisible() and room > 24:
+            text = self._head.fontMetrics().elidedText(
+                text, Qt.TextElideMode.ElideRight, room)
+        self._head.setText(text)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_head()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._fit_head()
 
     def _make_body(self) -> QWidget:      # pragma: no cover - overridden
         return QWidget()
@@ -1010,7 +1137,7 @@ class ThinkFold(_FoldRow):
         return self._text_box(self._text, 220)
 
     def _render_head(self):
-        self._head.setText(("▾ " if self._open else "▸ ") + self._label)
+        self._set_head(("▾ " if self._open else "▸ ") + self._label)
 
 
 class ToolRow(_FoldRow):
@@ -1051,8 +1178,7 @@ class ToolRow(_FoldRow):
         if failed and self._output.strip() and self._preview is None:
             # A failure shows its last lines without being opened.
             tail = "\n".join(self._output.strip().splitlines()[-3:])
-            self._preview = QLabel(tail[:600])
-            self._preview.setWordWrap(True)
+            self._preview = WrapText(tail[:600], indent=24)
             self._preview.setProperty("class", "toolFail")
             self._outer.addWidget(self._preview)
         self._rebuild_body()
@@ -1088,7 +1214,7 @@ class ToolRow(_FoldRow):
             self._preview.setVisible(not self._open)
         disp = self._display if len(self._display) <= 96 else self._display[:95] + "…"
         tail = f"   — {self._result}" if self._result else ""
-        self._head.setText(f"{self._glyph}  {self._tool}  {disp}{tail}")
+        self._set_head(f"{self._glyph}  {self._tool}  {disp}{tail}")
         self._head.setToolTip(self._full[:1500])
 
 

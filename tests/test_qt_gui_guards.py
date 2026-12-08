@@ -543,6 +543,48 @@ def test_bubble_markdown_replaces_the_stream_and_keeps_the_fold(qapp):
     assert long_label.textFormat() != Qt.TextFormat.MarkdownText
 
 
+def _settle(qapp, times=8):
+    for _ in range(times):
+        qapp.processEvents()
+
+
+def test_long_lines_wrap_instead_of_widening_the_chat(qapp):
+    # A QLabel can't break a URL or a code line: the chat grew wider than the
+    # window and, with no horizontal scrollbar, the text ran off screen.
+    from ui.qt_widgets import ChatView, ToolRow, WrapText
+    url = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/" + "a1b2c3d4" * 12
+    view = ChatView()
+    view.resize(500, 500)
+    view.show()
+    view.add_bubble("user").add_text("get " + url)
+    view.add_bubble("assistant").set_markdown(
+        "Run:\n\n```\ncurl.exe -L -C - -o model.gguf " + url + " --flag --other-flag\n```\n\nsee " + url)
+    row = ToolRow("run_shell", "run_shell: curl.exe -o x.gguf " + url)
+    row.set_output("error: " + "C:/a/long/path/" * 20, failed=True)
+    view._container_layout.insertWidget(view._container_layout.count() - 1, row)
+    _settle(qapp)
+    assert view.widget().width() <= view.viewport().width()
+    boxes = view.widget().findChildren(WrapText)
+    assert len(boxes) == 3
+    for box in boxes:                    # tall enough for every wrapped line
+        assert box.document().size().height() <= box.viewport().height() + 1
+    assert row._head.text().endswith("…") and row._head.toolTip().endswith(url)
+    narrow = boxes[1].height()
+    view.resize(900, 500)
+    _settle(qapp)
+    assert boxes[1].height() < narrow     # wider window, fewer lines
+    view.close()
+
+
+def test_reply_text_keeps_its_words_and_loads_nothing(qapp):
+    from ui.qt_widgets import WrapText
+    box = WrapText("see ![x](C:/Windows/win.ini) and `code`", markdown=True)
+    assert box.loadResource(2, None) is None
+    assert "code" in box.text()
+    plain = WrapText("a " * 10)
+    assert plain.text() == "a " * 10
+
+
 def test_queued_bubble_is_marked_and_cleared(qapp):
     from ui.qt_widgets import ChatView
     view = ChatView()

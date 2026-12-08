@@ -684,10 +684,15 @@ def generate_stylesheet(theme: dict = None) -> str:
         font-size: 7pt;
         color: {t['dim']};
     }}
-    QLabel[class="bubbleText"], ChatBubble QPlainTextEdit {{
+    QLabel[class="bubbleText"], QTextEdit[class="bubbleText"], ChatBubble QPlainTextEdit {{
         font-family: {mono}, monospace;
         font-size: 10pt;
         color: {t['text']};
+    }}
+    QTextEdit[class="bubbleText"], QTextEdit[class="toolFail"] {{
+        background: transparent;
+        border: none;
+        padding: 0px;
     }}
 
     ChatBubble[pending="true"] {{
@@ -759,6 +764,11 @@ def generate_stylesheet(theme: dict = None) -> str:
         font-family: {mono}, monospace;
         font-size: 9pt;
         padding-left: 24px;
+    }}
+    QTextEdit[class="toolFail"] {{
+        color: {t['error']};
+        font-family: {mono}, monospace;
+        font-size: 9pt;
     }}
     QFrame[class="approvalCard"] {{
         background-color: {rgba(t['warning'], 0.08)};
