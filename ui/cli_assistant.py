@@ -25,7 +25,8 @@ from core.inference import (ThinkFilter, compress_history,
 from core.prompts import build_assistant_prompt
 from core.knowledge import KnowledgeManager
 from core import harness
-from core.agent_loop import AgentRunner, RunConfig, RunControl, AutonomyLevel, Decision
+from core.agent_loop import (AgentRunner, RunConfig, RunControl, AutonomyLevel,
+                             Decision, agent_reply_tokens)
 from core.sandbox.approvals import ApprovalMemory
 from tools.agent_tools import (
     extract_agent_actions,
@@ -1061,6 +1062,12 @@ def run_assistant():
     def _agent_turn(text, cfg, history):
         """Run one turn (a plain message or a /run goal) and return its result."""
         cfg.interactive = True
+        # Room for thinking plus a whole file in one write_file call (see
+        # core.agent_loop.agent_reply_tokens).
+        try:
+            cfg.max_tokens = agent_reply_tokens(int(engine.get_context_size() or 0))
+        except Exception:
+            cfg.max_tokens = agent_reply_tokens()
         session_control.reset()
         # Built once per turn: the knowledge and session-map text in it move
         # as tools run, and a prompt that changed every round made the

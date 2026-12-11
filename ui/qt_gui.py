@@ -2674,6 +2674,15 @@ class ArtifexMainWindow(QMainWindow):
         # default of xhigh can think past the whole completion budget and
         # return nothing (see RunConfig.reasoning_effort).
         cfg.reasoning_effort = "medium"
+        # One round = thinking plus every tool call, and write_file carries
+        # the whole file: the chat mode's 2-4K default ran out mid-file
+        # (llama-server 500 "Failed to parse tool call arguments as JSON").
+        from core.agent_loop import agent_reply_tokens
+        try:
+            _ctx = int(self.engine.get_context_size() or 0) if self.engine else 0
+        except Exception:
+            _ctx = 0
+        cfg.max_tokens = agent_reply_tokens(_ctx)
 
         # Built once per turn, here on the UI thread: the knowledge and
         # session-map text it holds change as tools run, and a system prompt

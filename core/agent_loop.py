@@ -56,6 +56,30 @@ class AutonomyLevel(str, Enum):
 AUTONOMY_LEVELS = (AutonomyLevel.MANUAL, AutonomyLevel.GUIDED, AutonomyLevel.FULL_AUTO)
 
 
+# What one agent round may write: its thinking plus every tool call, and a
+# write_file call carries the whole file. The phone/API agent runs use 12288
+# (api/agent_api.py). The desktop and CLI agent views used the chat mode's
+# 2-4K default (by GPU tier), which a model that thinks first ran out of in
+# the middle of a file: llama-server then answers HTTP 500 "Failed to parse
+# tool call arguments as JSON" (2026-12-11, Qwen4 writing a game page).
+AGENT_REPLY_TOKENS = 12288
+
+
+def agent_reply_tokens(engine_ctx: int = 0) -> int:
+    """Per-round completion budget for an agent view: AGENT_REPLY_TOKENS,
+    held to half the loaded window so the input keeps the other half
+    (0 = window not known yet; the pre-flight fit still protects the input)."""
+    if engine_ctx and engine_ctx > 0:
+        return min(AGENT_REPLY_TOKENS, engine_ctx // 2)
+    return AGENT_REPLY_TOKENS
+
+
+def _is_cut_tool_call(error_text: str) -> bool:
+    """llama-server refused a reply whose native tool call it could not parse,
+    which is what a call cut off by max_tokens looks like."""
+    return "failed to parse tool call" in (error_text or "").lower()
+
+
 class Decision(str, Enum):
     APPROVE = "approve"   # run this action / continue past the pause
     # Run it, and don't ask again this run for actions the same rule covers
@@ -346,6 +370,8 @@ class AgentRunner:
     # Prompt size the engine reported when it refused a request for
     # overflowing the window (0 = the last failure was something else).
     _overflow_tokens = 0
+    # Set when the engine refused a reply whose tool call was cut off.
+    _call_cut = False
     # Real-tokens / heuristic ratio. Strata has no /tokenize, so the chars/4
     # estimate can run far under (x1.7-1.9 measured on agent runs, 2026-11-28).
     # Learned from every reply's reported prompt_tokens (_learn_tok_scale) and
@@ -385,6 +411,7 @@ class AgentRunner:
         self._actions_run = 0
         self._t0 = 0.0
         self._gen_error = ""
+        self._call_cut = False
         self.goal = ""
         # Set when a round returns zero content: the NEXT generation runs
         # with thinking off. See _generate().
@@ -498,6 +525,7 @@ class AgentRunner:
             history.append({"role": "user", "content": goal})
         consecutive_failures = 0
         format_retries = 0
+        cut_retries = 0        # replies refused for a cut-off tool call
         acted = False          # an action ran in this turn
         steer_nudged = False   # the one "carry on" nudge after a mid-turn message
 
@@ -543,6 +571,23 @@ class AgentRunner:
                     history.append({"role": "assistant", "content": resp})
                     self.emit(AgentEvent("assistant_message", text=resp, round=rnd))
                 return self._finish("stopped:user", history)
+            if not resp and self._call_cut:
+                # llama-server could not read a native tool call's arguments
+                # (HTTP 500 "Failed to parse tool call arguments as JSON"):
+                # the reply ran out of max_tokens in the middle of a call,
+                # typically a write_file carrying a whole file. Nothing ran.
+                # Tell the model and let it write the file in parts instead
+                # of ending the run.
+                if cut_retries < 2:
+                    cut_retries += 1
+                    self.emit(AgentEvent("format_retry", round=rnd,
+                                         reason="tool call cut off before it finished"))
+                    history.append({"role": "user", "content": self._cut_call_nudge()})
+                    continue
+                self.emit(AgentEvent(
+                    "error", round=rnd,
+                    reason="the model's tool call was cut off before it finished, "
+                           "three times running (llama-server could not parse it)"))
             if not resp and self._gen_error:
                 # Engine failure, not a model choice — don't report a clean
                 # "done" (empty resp with no actions would read as one).
@@ -1716,6 +1761,7 @@ class AgentRunner:
         from core.inference import ThinkFilter
         self._gen_error = ""
         self._overflow_tokens = 0
+        self._call_cut = False
         parts: List[str] = []
         think: List[str] = []
         think_t = [0.0, 0.0]     # first / last thinking token (monotonic)
@@ -1788,7 +1834,12 @@ class AgentRunner:
             _log.exception("agent_loop generation failed")
             self._gen_error = type(e).__name__
             self._overflow_tokens = _overflow_prompt_tokens(str(e))
-            self.emit(AgentEvent("error", reason=str(e), round=self._round))
+            self._call_cut = _is_cut_tool_call(str(e))
+            if not self._call_cut:
+                # A cut-off tool call is retried (see run()); its multi-KB
+                # error body would only alarm the user. Reported if the
+                # retries run out.
+                self.emit(AgentEvent("error", reason=str(e), round=self._round))
             self._safe(tf.flush)
             return ""
         self._safe(tf.flush)
@@ -2019,6 +2070,21 @@ class AgentRunner:
             "was cut off mid-thought. Thinking is DISABLED for this turn — "
             "do not deliberate. Emit the tool call or the answer immediately. "
             'If the GOAL is already complete, emit @done("summary").'
+        )
+
+    @staticmethod
+    def _cut_call_nudge() -> str:
+        """llama-server refused the round: a tool call was cut off mid-way."""
+        return (
+            "[TOOL CALL CUT OFF - automated] Your last reply ended in the "
+            "middle of a tool call, so the call could not be read and nothing "
+            "ran. A reply has a fixed length, and a call that carries a whole "
+            "large file runs past it. Write large files in parts: call "
+            "write_file with the first part (about 150 lines), ending it with "
+            "a placeholder line such as <!-- CONTINUE --> or // CONTINUE. Then "
+            "call edit_file with old_text set to that placeholder and "
+            "new_text set to the next part followed by the placeholder again. "
+            "Leave the placeholder out of the last part."
         )
 
     @staticmethod
