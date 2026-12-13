@@ -360,6 +360,10 @@ void main(){
 .holo-hud b { color: var(--accent3); font-weight: 700; }
 .holo-setup { display: inline-block; margin-top: 3px; padding: 1px 6px; border: 1px solid currentColor; border-radius: 2px; }
 #holo-diag:empty { display: none; }
+/* The chat's context bar, compact (app.html paints it: paintChatCtx). */
+.holo-ctx { margin-top: 3px; gap: 1px 6px; font-size: inherit; color: var(--accent); }
+.holo-ctx .cm-label { font-family: inherit; letter-spacing: inherit; }
+.holo-ctx .cm-track { flex: 0 0 56px; min-width: 56px; height: 3px; }
 .holo-sheet { position: absolute; left: 0; right: 0; bottom: 0; z-index: 6; display: flex; flex-direction: column; gap: 10px;
   padding: 12px calc(var(--gut) + var(--sar)) calc(12px + var(--sab)) calc(var(--gut) + var(--sal));
   background: var(--panel, #0d0f1e); border-top: 1px solid var(--accent); box-shadow: 0 -8px 30px rgba(0,0,0,.6); }
@@ -463,7 +467,7 @@ void main(){
         <div class="holo-grid"></div><div class="holo-beam"></div>
         <div class="holo-base"><div><i></i><i></i><i></i></div></div>
         <canvas></canvas>
-        <div class="holo-hud l">Artifex // holo-link<br>state: <b id="holo-state">idle</b><br><span id="holo-diag" style="color:var(--dim)"></span></div>
+        <div class="holo-hud l">Artifex // holo-link<br>state: <b id="holo-state">idle</b><br><span id="holo-diag" style="color:var(--dim)"></span><div id="holo-ctx" class="ctx-meter holo-ctx hidden" role="meter" aria-label="Context" aria-valuemin="0" aria-valuemax="1" aria-valuenow="0"><span class="cm-label"></span><span class="cm-track" aria-hidden="true"><span class="cm-fill"></span></span></div></div>
         <button class="holo-hud r" id="holo-hudr" aria-label="Holo setup">sync <span id="holo-sync">98.2</span>%<br><span id="holo-vname">voice</span><br><span id="holo-model">core</span><br><span id="holo-pname">prompt</span><br><span id="holo-aname">avatar</span><br><span class="holo-setup">&#9881; setup</span></button>
         <input type="file" id="holo-file" accept="image/*" class="hidden">
         <div class="holo-editor hidden" id="holo-editor"></div>

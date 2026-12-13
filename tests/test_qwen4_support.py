@@ -77,8 +77,16 @@ def test_profile_pins_its_own_build_and_plans_every_shard(tmp_path):
 
 
 def test_a_model_needing_a_newer_build_is_refused_up_front(tmp_path):
+    cat = _catalog()
+    cat["llama_cpp"]["tag"] = "b12651"          # a build from before Qwen4
     with pytest.raises(ValueError, match="needs llama.cpp b12969"):
-        recipes.plan(_probe(), _catalog(), str(tmp_path), model_id=NEW)
+        recipes.plan(_probe(), cat, str(tmp_path), model_id=NEW)
+
+
+def test_the_catalog_build_runs_a_model_that_needs_b12969(tmp_path):
+    # The catalog-wide build is one with Qwen4 (b12969+) since 2026-12-13.
+    pl = recipes.plan(_probe(), _catalog(), str(tmp_path), model_id=NEW)
+    assert [i["model"]["id"] for i in pl["models"]] == [NEW]
 
 
 def _quiet_install(monkeypatch, calls):

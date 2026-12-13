@@ -304,6 +304,47 @@
     }
     .thinking summary { cursor: pointer; color: var(--accent2); }
 
+    /* ── Context bar (src/chat/context-meter.ts) ───────────── */
+    .ctx-meter {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 2px 10px;
+      padding: 6px 20px 0;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--dim);
+    }
+    .ctx-meter[hidden] { display: none; }
+    .ctx-meter .cm-label {
+      flex: 0 1 auto;
+      min-width: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .ctx-meter .cm-track {
+      flex: 1 1 60px;
+      min-width: 60px;
+      height: 4px;
+      border-radius: 2px;
+      background: var(--bg2);
+      border: 1px solid #222244;
+      overflow: hidden;
+    }
+    .ctx-meter .cm-fill {
+      display: block;
+      height: 100%;
+      width: 0;
+      background: var(--accent);
+      transition: width .3s;
+    }
+    .ctx-meter.warn .cm-fill { background: var(--warn); }
+    .ctx-meter.warn .cm-label { color: var(--warn); }
+    .ctx-meter.full .cm-fill { background: var(--error); }
+    .ctx-meter.full .cm-label { color: var(--error); }
+    @media (max-width: 600px) { .ctx-meter { padding: 6px 12px 0; } }
+
     /* ── Input Bar ───────────────────────────────────────── */
     .input-bar {
       padding: 12px 20px;
@@ -518,6 +559,10 @@
         </div>
       </div>
       <div id="image-chips" style="display:none;gap:6px;flex-wrap:wrap;padding:4px 8px"></div>
+      <div id="ctx-meter" class="ctx-meter" role="meter" aria-label="Context"
+           aria-valuemin="0" aria-valuemax="1" aria-valuenow="0" hidden>
+        <span class="cm-label"></span><span class="cm-track" aria-hidden="true"><span class="cm-fill"></span></span>
+      </div>
       <div class="input-bar">
         <button class="btn btn-dim" id="attach-btn"
                 title="Attach text/code files — images need a vision model"

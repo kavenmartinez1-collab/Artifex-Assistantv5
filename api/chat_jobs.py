@@ -240,8 +240,17 @@ def _worker(job: ChatJob, stream_factory, model: str, session_dir: str):
             history = [_flatten_image_content(m) for m in job.req.messages
                        if isinstance(m, dict) and m.get("role") != "system"]
             history = history + [{"role": "assistant", "content": job.text}]
+            # The context bar's reading for this chat (core/context_meter
+            # turn_used): the server's context_tokens, else prompt + reply.
+            us = job.usage if isinstance(job.usage, dict) else {}
+            used = us.get("context_tokens") or (
+                (us.get("prompt_tokens") or 0) + (us.get("completion_tokens") or 0))
+            context = ({"used": used, "window": us.get("context_window") or 0,
+                        "messages": len(history), "model": job.req.model}
+                       if used else None)
             ok = write_session(session_dir, job.req.session_id, history,
-                               model=job.req.session_model or job.req.model)
+                               model=job.req.session_model or job.req.model,
+                               context=context)
             _log.info("Chat job %s: session %s write %s",
                       job.id, job.req.session_id, "ok" if ok else "FAILED")
         except Exception:

@@ -20,6 +20,7 @@ import { descriptorFromHFConfig } from './model/model-descriptor';
 import type { TensorRole } from './model/tensor-locator';
 import { MAX_ATTN_SEQ_LEN } from './engine/forward-pass';
 import { buildActiveMessages, type ChatMessage } from './chat/context';
+import { measureContext, contextSummary, contextLevel, fillWidth } from './chat/context-meter';
 import {
   autoSave, saveSession, listSessions, loadSession,
   buildSessionState, exportSessionFile, importSessionFile, type SessionFile,
@@ -1440,6 +1441,58 @@ sendBtn.addEventListener('click', () => {
 /** How many tool hops one Send can trigger before the loop is cut. */
 const MAX_TOOL_HOPS = 5;
 
+// ─── Context bar ─────────────────────────────────────────────────────────────
+// Tokens the chat holds (last request's prompt + reply), the window (the KV
+// session's capacity: what the engine can actually hold), what is left.
+
+let ctxUsed = 0;
+let ctxEstimated = false;
+
+function paintContextBar(): void {
+  const box = document.getElementById('ctx-meter');
+  if (!box) return;
+  const win = session?.kvSession?.capacity ?? 0;
+  if (!ctxUsed && !win) { box.hidden = true; return; }
+  const m = measureContext(ctxUsed, win);
+  const text = contextSummary(m.used, m.window, ctxEstimated);
+  box.hidden = false;
+  box.classList.remove('ok', 'warn', 'full');
+  box.classList.add(contextLevel(m.frac));
+  const label = box.querySelector<HTMLElement>('.cm-label');
+  if (label) label.textContent = text;
+  const fill = box.querySelector<HTMLElement>('.cm-fill');
+  if (fill) fill.style.width = fillWidth(m);
+  box.title = text;
+  box.setAttribute('aria-label', text);
+  box.setAttribute('aria-valuetext', text);
+  box.setAttribute('aria-valuemax', String(m.window || 1));
+  box.setAttribute('aria-valuenow', String(m.window ? Math.min(m.used, m.window) : 0));
+}
+
+/** After a request: the engine's own counts. */
+function setContextUsed(promptTokens: number, replyTokens: number): void {
+  ctxUsed = (promptTokens || 0) + (replyTokens || 0);
+  ctxEstimated = false;
+  paintContextBar();
+}
+
+/** New / cleared / loaded chat, or a model (window) change: an estimate of
+ *  the history the next send will carry (real tokenizer when a model is
+ *  loaded, else chars/4), shown with "~"; 0 for an empty chat. */
+function resetContextBar(): void {
+  if (chatHistory.length === 0) {
+    ctxUsed = 0;
+    ctxEstimated = false;
+  } else {
+    const text = chatHistory.map(m => m.content).join('\n');
+    let n = Math.ceil(text.length / 4);
+    try { if (session) n = session.tokenizer.encode(text).length; } catch { /* keep chars/4 */ }
+    ctxUsed = n;
+    ctxEstimated = true;
+  }
+  paintContextBar();
+}
+
 /** One chat turn: window history, stream the response with markdown rendering,
  *  write the turn back to history. When tools are enabled and the model ends
  *  with a ```tool_call block, the tool runs and the model continues — up to
@@ -1599,6 +1652,7 @@ async function runGeneration(text: string, userDiv: HTMLElement): Promise<void> 
       attachMeta(responseDiv,
         `${result.numTokens} tokens | ${result.tokensPerSecond.toFixed(1)} tok/s | `
         + `${(result.totalMs / 1000).toFixed(1)}s | ${result.stopReason}`);
+      setContextUsed(result.promptTokens, result.numTokens);
       setStatus(result.stopReason === 'aborted'
         ? `Stopped after ${result.numTokens} tokens`
         : `Generated ${result.numTokens} tokens at ${result.tokensPerSecond.toFixed(1)} tok/s`);
@@ -3145,6 +3199,7 @@ clearBtn.addEventListener('click', () => {
   messagesEl.innerHTML = '';
   chatHistory = [];
   session?.resetKV?.();
+  resetContextBar();
   // Remember the clear so the boot-time restore doesn't resurrect autosaves
   // from before it.
   try { localStorage.setItem('artifex-ui:cleared-at', String(Date.now() / 1000)); } catch {}
@@ -3159,6 +3214,7 @@ function applyLoadedSession(state: SessionFile) {
   session?.resetKV?.();  // history changed — next send does a full prefill
   messagesEl.innerHTML = '';
   for (const m of chatHistory) addChatMessage(m);
+  resetContextBar();
   const model = state.metadata?.model ? ` (saved with ${state.metadata.model})` : '';
   addMessage('system', `Session "${state.name}" loaded — ${chatHistory.length} messages${model}.`);
 }
@@ -3246,6 +3302,7 @@ unloadBtn.addEventListener('click', async () => {
     unloadModel(currentModel);
     currentModel = null;
     session = null;
+    resetContextBar();
     addMessage('system', `Model unloaded: ${name} — freed ${freed} GPU memory`);
     setStatus('Model unloaded');
     updateFooter({ model: 'none' });
@@ -3374,6 +3431,7 @@ presetSelect.addEventListener('change', persistUISettings);
 /** Called by both load paths once the engine is ready. */
 function markModelReady(repo: string): void {
   bridgeReadyRepo = repo;
+  resetContextBar();  // new model, new window; the KV starts empty
   try { localStorage.setItem(UI_STORE + 'last-model', repo); } catch {}
   // Mid-chat model switch: history is text-level, so it carries over — the
   // new model just re-prefills it on the next send.
@@ -3399,6 +3457,7 @@ function restoreLastConversation(): void {
       (m): m is ChatMessage => m.role === 'user' || m.role === 'assistant');
     if (chatHistory.length === 0) return;
     for (const m of chatHistory) addChatMessage(m);
+    resetContextBar();
     addMessage('system',
       `Restored last conversation (${chatHistory.length} messages) — Clear Chat to start fresh.`);
   } catch { /* corrupt store — start clean */ }
