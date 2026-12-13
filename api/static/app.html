@@ -204,6 +204,30 @@
     font-size: 11px; color: var(--dim); text-align: center;
     padding: 2px 0 4px; flex: none; display: none;
   }
+  /* Context bar: how full the conversation is (core/context_meter.py).
+     Label + thin track on one line; the label drops under the track when
+     the screen is too narrow for both. */
+  .ctx-meter {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 2px 8px;
+    flex: none; min-width: 0; font-size: 11px; color: var(--dim);
+  }
+  #chat-ctx { padding: 4px calc(var(--gut) + var(--sar)) 2px calc(var(--gut) + var(--sal)); }
+  .ctx-meter .cm-label {
+    flex: 0 1 auto; min-width: 0; font-family: var(--mono);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .ctx-meter .cm-track {
+    flex: 1 1 60px; min-width: 60px; height: 4px; border-radius: 2px;
+    background: var(--panel2); border: 1px solid var(--border); overflow: hidden;
+  }
+  .ctx-meter .cm-fill {
+    display: block; height: 100%; width: 0; background: var(--accent);
+    transition: width .3s;
+  }
+  .ctx-meter.warn .cm-fill { background: var(--warn); }
+  .ctx-meter.warn .cm-label { color: var(--warn); }
+  .ctx-meter.full .cm-fill { background: var(--err); }
+  .ctx-meter.full .cm-label { color: var(--err); }
   .to-bottom {
     position: absolute; right: calc(10px + var(--sar)); bottom: 10px; z-index: 4;
     width: var(--tap); height: var(--tap); border-radius: 50%;
@@ -870,6 +894,9 @@
   @keyframes sweep { to { background-position: -200% 0; } }
   .cursor { box-shadow: 0 0 8px var(--accent), 0 0 16px rgba(0,240,255,.5); }
   #stats { font-family: var(--mono); letter-spacing: .5px; color: var(--accent); opacity: .75; }
+  .ctx-meter .cm-label { letter-spacing: .5px; }
+  .ctx-meter .cm-track { border-radius: 1px; border-color: rgba(0,240,255,.25); }
+  .ctx-meter.ok .cm-fill { box-shadow: 0 0 6px rgba(0,240,255,.6); }
   .to-bottom { border-color: rgba(0,240,255,.45); color: var(--accent); box-shadow: 0 0 12px rgba(0,240,255,.25), 0 3px 12px rgba(0,0,0,.5); }
 
   /* Markdown accents */
@@ -997,6 +1024,10 @@
       onclick="scrollChatToBottom()">&#8595;</button>
   </div>
   <div id="stats"></div>
+  <div id="chat-ctx" class="ctx-meter hidden" role="meter" aria-label="Context"
+    aria-valuemin="0" aria-valuemax="1" aria-valuenow="0">
+    <span class="cm-label"></span><span class="cm-track" aria-hidden="true"><span class="cm-fill"></span></span>
+  </div>
   <div id="input-bar">
     <div id="attach-err" class="hidden"></div>
     <div id="attach-strip" class="hidden"></div>
@@ -1062,6 +1093,10 @@
       <span id="agent-status">Ready.</span>
       <button id="agent-new" class="hidden" onclick="newAgentSession()"
         title="Leave this conversation and start a fresh one">New</button>
+    </div>
+    <div id="agent-ctx" class="ctx-meter hidden" role="meter" aria-label="Context"
+      aria-valuemin="0" aria-valuemax="1" aria-valuenow="0">
+      <span class="cm-label"></span><span class="cm-track" aria-hidden="true"><span class="cm-fill"></span></span>
     </div>
     <div class="ab-row" id="agent-composer">
       <textarea id="agent-msg" rows="1" enterkeyhint="send"
@@ -1461,6 +1496,159 @@ function windowTokens() {
   const hm = turnHolo && turnHolo.model;
   return (hm && modelCtxCaps[hm]) || selectedCtxCap() || engineCtx || 0;
 }
+
+// ── Context bar ──────────────────────────────────────────
+// How full the conversation is: the tokens it holds (the last request's
+// prompt + reply; every turn re-sends the whole chat, so summing turns would
+// count the history again each time), the window, and what is left.
+// A copy of core/context_meter.py: keep the wording and thresholds in step.
+const CTX_WARN_AT = 0.60, CTX_FULL_AT = 0.85;
+// Python's round(): half to even (12.5 -> 12), so labels match the desktop.
+function ctxRound(x) {
+  const f = Math.floor(x), d = x - f;
+  return d > 0.5 ? f + 1 : d < 0.5 ? f : (f % 2 === 0 ? f : f + 1);
+}
+function ctxMeasure(used, win) {
+  used = Math.max(Math.trunc(Number(used) || 0), 0);
+  win = Math.max(Math.trunc(Number(win) || 0), 0);
+  if (win <= 0) return { used: used, window: 0, left: 0, frac: null };
+  return { used: used, window: win, left: Math.max(win - used, 0), frac: Math.min(used / win, 1) };
+}
+// 850, 12.3K, 64K, 1.0M. K = 1024 (65536 = 64K), so used + left = window.
+function ctxFmt(n) {
+  n = Math.trunc(Number(n) || 0);
+  if (n < 1024) return String(n);
+  if (n < 1048576) {
+    const t = ctxRound(n * 10 / 1024);           // tenths of a K, exact
+    return (n / 1024 < 100 && t / 10 !== ctxRound(n / 1024))
+      ? (t / 10).toFixed(1) + "K" : ctxRound(n / 1024) + "K";
+  }
+  return (ctxRound(n * 10 / 1048576) / 10).toFixed(1) + "M";
+}
+function ctxLevel(frac) {
+  if (frac === null || frac === undefined) return "ok";
+  return frac >= CTX_FULL_AT ? "full" : frac >= CTX_WARN_AT ? "warn" : "ok";
+}
+// "Context 12.3K / 64K (19%) - 51.7K left"; "~" marks an estimate.
+function ctxSummary(used, win, estimated) {
+  const m = ctxMeasure(used, win), approx = estimated ? "~" : "";
+  if (m.frac === null) return "Context " + approx + ctxFmt(m.used) + " tokens (window unknown)";
+  return "Context " + approx + ctxFmt(m.used) + " / " + ctxFmt(m.window) +
+    " (" + ctxRound(m.frac * 100) + "%) - " + ctxFmt(m.left) + " left";
+}
+// Paint one .ctx-meter (label + track). `short(m, estimated)` replaces the
+// visible label (the Holo HUD); the full sentence always goes to aria/title.
+function paintCtxMeter(box, used, win, estimated, short) {
+  if (!box) return;
+  const m = ctxMeasure(used, win);
+  const text = ctxSummary(m.used, m.window, estimated);
+  box.classList.remove("hidden", "ok", "warn", "full");
+  box.classList.add(ctxLevel(m.frac));
+  const label = box.querySelector(".cm-label");
+  if (label) label.textContent = short ? short(m, estimated) : text;
+  const fill = box.querySelector(".cm-fill");
+  // Never drawn empty while something is in it; no fill when the window is unknown.
+  if (fill) fill.style.width = (m.frac === null || !m.used) ? "0"
+    : "max(2px, " + (m.frac * 100).toFixed(2) + "%)";
+  box.title = text;
+  box.setAttribute("aria-label", text);
+  box.setAttribute("aria-valuetext", text);
+  box.setAttribute("aria-valuemin", "0");
+  box.setAttribute("aria-valuemax", String(m.window || 1));
+  box.setAttribute("aria-valuenow", String(m.window ? Math.min(m.used, m.window) : 0));
+}
+
+// The chat's reading per session: {used, window, messages, model, estimated}.
+// `messages` is the conversation length it describes, so a chat that grew
+// since (a reply that landed while away) is shown as an estimate instead.
+// Kept here per device and in the server-side session (syncSession), so a
+// chat reopened anywhere shows its bar before its next turn.
+const CTX_STORE_KEY = "ax_ctx_use";
+const CTX_STORE_MAX = 60;
+let ctxBySession = {};
+try { ctxBySession = JSON.parse(localStorage.getItem(CTX_STORE_KEY) || "{}") || {}; } catch (e) { ctxBySession = {}; }
+function saveCtxStore() {
+  try {
+    const ids = Object.keys(ctxBySession);
+    if (ids.length > CTX_STORE_MAX) {
+      ids.sort((a, b) => (ctxBySession[a].t || 0) - (ctxBySession[b].t || 0));
+      for (const id of ids.slice(0, ids.length - CTX_STORE_MAX)) delete ctxBySession[id];
+    }
+    localStorage.setItem(CTX_STORE_KEY, JSON.stringify(ctxBySession));
+  } catch (e) {}
+}
+function ctxUsedFromUsage(usage) {
+  // context_tokens: the server's measure of the conversation itself. The
+  // prompt_tokens sum counts the prompt again for every tool round.
+  return (usage && (usage.context_tokens ||
+    (usage.prompt_tokens || 0) + (usage.completion_tokens || 0))) || 0;
+}
+function recordChatCtx(usage, model) {
+  const used = ctxUsedFromUsage(usage);
+  if (!used || !activeSessionId) return;
+  ctxBySession[activeSessionId] = {
+    used: used, window: Number(usage.context_window) || 0,
+    messages: conversation.length, model: model || "", estimated: false, t: Date.now(),
+  };
+  saveCtxStore();
+}
+// The server's copy (GET /v1/sessions/{id}) when it describes the chat as
+// loaded and this device's does not (it was continued on another device).
+function adoptSessionCtx(id, s) {
+  const c = s && s.context;
+  if (!id || !c || !(c.used > 0)) return;
+  const local = ctxBySession[id], n = conversation.length;
+  if (local && (local.messages === n || c.messages !== n)) return;
+  ctxBySession[id] = {
+    used: c.used, window: c.window || 0, messages: c.messages || 0,
+    model: c.model || "", estimated: !!c.estimated, t: Date.now(),
+  };
+  saveCtxStore();
+}
+function ctxForSync() {
+  const r = activeSessionId && ctxBySession[activeSessionId];
+  return r ? { used: r.used, window: r.window, messages: r.messages,
+               model: r.model || undefined, estimated: !!r.estimated } : undefined;
+}
+// The window for a model: the one the last turn ran against when it was
+// this model (the server reports it), else the same choice windowTokens()
+// makes (configured cap, else the loaded engine).
+function ctxWindowFor(model, rec) {
+  if (rec && rec.window && (!rec.model || rec.model === model)) return rec.window;
+  return (model && modelCtxCaps[model]) || engineCtx || 0;
+}
+function chatCtxUsed(rec) {
+  const n = conversation.length;
+  if (rec && rec.messages === n) return { used: rec.used, est: !!rec.estimated };
+  if (!n) return { used: 0, est: false };
+  // Grew (or was never measured): the last reading plus chars/4 of the rest.
+  let base = 0, from = 0;
+  if (rec && rec.messages > 0 && rec.messages < n) { base = rec.used; from = rec.messages; }
+  let c = 0;
+  for (let i = from; i < n; i++) c += flattenContent(conversation[i] && conversation[i].content).length;
+  return { used: base + Math.ceil(c / 4), est: true };
+}
+function holoCtxText(m, est) {
+  const u = (est ? "~" : "") + ctxFmt(m.used);
+  return m.frac === null ? "ctx " + u : "ctx " + u + "/" + ctxFmt(m.window) + " " + ctxRound(m.frac * 100) + "%";
+}
+// The Chat tab's bar and Holo's HUD copy, for the chat on screen.
+function paintChatCtx() {
+  const rec = (activeSessionId && ctxBySession[activeSessionId]) || null;
+  const u = chatCtxUsed(rec);
+  const sel = $("model-select").value;
+  const box = $("chat-ctx");
+  const win = ctxWindowFor(sel, rec);
+  if (!u.used && !win) box.classList.add("hidden");
+  else paintCtxMeter(box, u.used, win, u.est);
+  const hb = $("holo-ctx");
+  if (hb) {
+    const hm = (window.Holo && Holo.model && Holo.model()) || sel;
+    const hw = ctxWindowFor(hm, rec);
+    if (!u.used && !hw) hb.classList.add("hidden");
+    else paintCtxMeter(hb, u.used, hw, u.est, holoCtxText);
+  }
+}
 // Input tokens a send may use: window minus the completion reservation minus
 // a template margin (mirrors context_input_budget() in core/inference.py).
 function tokenBudget() {
@@ -1791,6 +1979,7 @@ function showTab(name) {
   $("holo-view").classList.toggle("hidden", name !== "holo");
   $("tab-holo").classList.toggle("on", name === "holo");
   if (window.Holo) Holo.visible(name === "holo");
+  if (name === "holo" || name === "chat") paintChatCtx();
   if (name === "agent") {
     $("tab-agent").classList.remove("unread");
     scrollAgentToBottom();
@@ -1830,7 +2019,7 @@ async function connect() {
     // Engine ctx for context budgeting (best effort, non-blocking)
     fetch("/v1/engine", { headers: authHeaders() })
       .then(r => r.ok ? r.json() : null)
-      .then(e => { if (e) engineCtx = e.ctx || e.ctx_cap || e.queue_tier || 0; })
+      .then(e => { if (e) { engineCtx = e.ctx || e.ctx_cap || e.queue_tier || 0; paintChatCtx(); } })
       .catch(() => {});
     bootSession().then(bootChatJob);
     if (phoneToolsFull && !agentRunId) agentBoot();
@@ -1864,11 +2053,13 @@ async function loadModels() {
   if (chosen) sel.value = chosen;
   applyCtxCap(selectedCtxCap());
   refreshModelBadge();
+  paintChatCtx();
 }
 $("model-select").addEventListener("change", () => {
   applyCtxCap(selectedCtxCap());
   store.save();
   refreshModelBadge();
+  paintChatCtx();               // a different model, a different window
 });
 
 // The badge shows what the PC has LOADED, not just the dropdown. Picking a
@@ -2288,6 +2479,7 @@ function renderTranscript() {
     appendMessage(m.role === "user" ? "user" : "assistant", m.content);
   }
   $("stats").style.display = "none";
+  paintChatCtx();                // switched / new / reloaded chat: its own bar
   pinTo(messagesDiv);
   updateToBottom();
 }
@@ -2333,7 +2525,8 @@ async function syncSession(isRetry) {
     const r = await fetch("/v1/sessions/" + id, {
       method: "PUT",
       headers: authHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({ messages: msgs, model: $("model-select").value || undefined }),
+      body: JSON.stringify({ messages: msgs, model: $("model-select").value || undefined,
+                             context: ctxForSync() }),
     });
     if (!r.ok) throw new Error("HTTP " + r.status);
     if ($("sidebar").classList.contains("open")) refreshSessions();
@@ -2405,6 +2598,7 @@ async function loadSession(id) {
     pendingTurnEl = null;
     compactNext = false;        // that was about the chat being left
     conversation = (s.messages || []).filter(m => m && m.role !== "system");
+    adoptSessionCtx(id, s);
     clearAttachments();
     renderTranscript();
     if (window.Holo) Holo.hush(true);
@@ -2446,6 +2640,7 @@ async function deleteSession(id) {
   try {
     const r = await fetch("/v1/sessions/" + id, { method: "DELETE", headers: authHeaders() });
     if (!r.ok && r.status !== 404) return;
+    if (ctxBySession[id]) { delete ctxBySession[id]; saveCtxStore(); }
     if (id === activeSessionId) {
       // A reply still streaming into the chat being deleted would carry on
       // unseen, and the server would save it and bring the chat back.
@@ -2571,6 +2766,7 @@ async function bootSession() {
     if (!r.ok) { bootedSession = false; return; }
     const s = await r.json();
     conversation = (s.messages || []).filter(m => m && m.role !== "system");
+    adoptSessionCtx(id, s);
     renderTranscript();
     localStorage.removeItem(LEGACY_CONV_KEY);
   } catch (e) {
@@ -2620,13 +2816,13 @@ function isCompactSummary(m) {
   return !!m && m.role === "user" && flattenContent(m.content).indexOf(COMPACT_TAG) === 0;
 }
 
-// Record the real context use of the exchange that just finished.
-function noteCtxUse(usage) {
-  // context_tokens: the server's measure of the conversation itself. The
-  // prompt_tokens sum counts the prompt again for every tool round.
-  const tok = (usage && (usage.context_tokens ||
-    (usage.prompt_tokens || 0) + (usage.completion_tokens || 0))) || 0;
+// Record the real context use of the exchange that just finished (for
+// compactDue() and the context bar). `model`: the one that answered.
+function noteCtxUse(usage, model) {
+  const tok = ctxUsedFromUsage(usage);
   if (tok) lastCtxUse = { tok: tok, len: conversation.length, sid: activeSessionId };
+  recordChatCtx(usage, model);
+  paintChatCtx();
 }
 
 // Is the conversation due a compaction? Any of: the char estimate, the real
@@ -3174,6 +3370,7 @@ async function runAssistantTurn(opts) {
   let sawContent = false;
   let finishReason = "";
   let usage = null;
+  let turnModel = null;          // the model this turn was sent to (context bar)
   let renderTimer = null;
   let jobFinished = false;       // the job reached a terminal state
   let dropped = false;           // feed died while the job may still be running
@@ -3371,6 +3568,7 @@ async function runAssistantTurn(opts) {
       }
 
       const base = buildChatPayload();
+      turnModel = base.model || null;
       if (base.visionOverride) {
         addBlock(Object.assign(document.createElement("div"),
           { className: "tool-status", textContent: "— using vision model —" }));
@@ -3455,11 +3653,12 @@ async function runAssistantTurn(opts) {
         autoReadOn() && !(window.Holo && Holo.speaksLive())) {
       speakBubble(body, bubble.querySelector(".speak-btn"));
     }
+    // Context reading first, so the PUT below carries it with the session.
+    if (usage && keep) noteCtxUse(usage, turnModel);
     // The server already wrote a completed exchange into the session; this
     // PUT is a same-content overwrite, and the only writer for a stopped or
     // errored job.
     if (keep) syncSession(false);  // fire-and-forget; never blocks the UI
-    if (usage && keep) noteCtxUse(usage);
     if (usage && keep) {
       const el = ((Date.now() - t0) / 1000);
       $("stats").style.display = "block";
@@ -3505,6 +3704,7 @@ async function reloadActiveSession(sessionId) {
     activeSessionId = id;
     localStorage.setItem(SESSION_KEY, id);
     conversation = (s.messages || []).filter(m => m && m.role !== "system");
+    adoptSessionCtx(id, s);
     renderTranscript();
     if (window.Holo) Holo.historyChanged();
     return true;
@@ -4085,6 +4285,37 @@ function feedAdd(node, force) {
 function feedReset() {
   feed().innerHTML = AGENT_WELCOME_HTML;
   agStream = null; agRow = null; agCard = null; agLastText = "";
+  agentCtxReset();               // a new / reopened run: its own bar
+}
+
+// The run's context bar, from its "context" events (one per round; on a
+// replay the newest wins). Window: the event's, else the run snapshot's
+// context_window.
+let agentCtx = null;
+let agentRunWindow = 0;
+let agentWinAsked = false;
+function agentCtxReset() {
+  agentCtx = null;
+  agentRunWindow = 0;
+  agentWinAsked = false;
+  paintAgentCtx();
+}
+function paintAgentCtx() {
+  const box = $("agent-ctx");
+  if (!agentCtx) { box.classList.add("hidden"); return; }
+  paintCtxMeter(box, agentCtx.used, agentCtx.window || agentRunWindow, agentCtx.estimated);
+}
+async function fetchAgentRunWindow() {
+  const id = agentRunId;
+  if (!id || agentWinAsked) return;
+  agentWinAsked = true;
+  try {
+    const r = await fetch("/v1/agent/runs/" + id, { headers: authHeaders() });
+    if (!r.ok || id !== agentRunId) return;
+    const s = await r.json();
+    agentRunWindow = Number(s.context_window) || 0;
+    paintAgentCtx();
+  } catch (e) {}
 }
 function agentNote(text, cls) {
   return feedAdd(el("div", "ev ev-note" + (cls ? " " + cls : ""), text));
@@ -4654,6 +4885,7 @@ function scheduleReattach(delay) {
       if (r.status === 404) { finishRun("gone", ""); clearRunRef(); return; }
       if (!r.ok) { scheduleReattach(); return; }   // 401/5xx: keep the run ref
       const s = await r.json();
+      if (s.context_window) { agentRunWindow = Number(s.context_window) || 0; paintAgentCtx(); }
       // The stream drains whatever we missed and ends itself on a finished
       // turn; a prompt whose event we never saw comes from the snapshot.
       if (s.pending_approval && !agCard) {
@@ -4713,6 +4945,15 @@ function agentEvent(ev) {
     agGenerating = true;
     agentChunk(ev.thinking || "", true);
     agentChunk(ev.text || "", false);
+    return;
+  }
+  if (k === "context") {
+    // Once per round: tokens the run's conversation holds. Bar only, no
+    // feed line, and it must not close a live reply or an approval card.
+    const st = ev.stats || {};
+    agentCtx = { used: st.used || 0, window: st.window || 0, estimated: !!st.estimated };
+    paintAgentCtx();
+    if (!agentCtx.window && !agentRunWindow) fetchAgentRunWindow();
     return;
   }
 
@@ -4889,6 +5130,7 @@ async function agentBoot() {
     agentRetries = 0;
     agPending = [];
     feedReset();
+    agentRunWindow = Number(s.context_window) || 0;
     if (!agentDone) turnClock(true);
     updateAgentUi();
     // The whole conversation again, from the server's event buffer: the page

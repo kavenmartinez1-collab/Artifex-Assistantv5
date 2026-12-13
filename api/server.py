@@ -727,6 +727,17 @@ def _resolve_model_for_request(requested, has_images: bool, backend: str) -> str
     )
 
 
+def _ollama_window(model, model_config) -> int:
+    """The most num_ctx can grow to for this Ollama model (the per-request
+    value is auto-sized to the prompt, so it says little about the room
+    left), for x_usage.context_window. Same number OllamaEngine reports."""
+    from core.ollama_ctx import compute_safe_ctx
+    try:
+        return int(compute_safe_ctx(model, 1 << 30, model_config))
+    except Exception:
+        return 0
+
+
 def _proxy_ollama_chat(ollama_messages, model, temperature, max_tokens, options, timeout):
     """Forward a request to Ollama's /api/chat and return an OpenAI-format response."""
     from core.config import get_ollama_model_config
@@ -831,6 +842,7 @@ def _proxy_ollama_chat(ollama_messages, model, temperature, max_tokens, options,
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens,
+            "context_window": _ollama_window(model, model_config),
         },
         "x_backend": "ollama",
     }
@@ -980,6 +992,9 @@ def _stream_ollama_raw(ollama_messages, model, temperature, max_tokens,
                     "prompt_tokens": chunk.get("prompt_eval_count", 0),
                     "completion_tokens": chunk.get("eval_count", 0),
                     "done_reason": chunk.get("done_reason", "stop"),
+                    # The most this model's window can grow to, for the
+                    # clients' context bars (x_usage.context_window).
+                    "context_window": _ollama_window(model, model_config),
                 }))
                 break
     except _StreamAbandoned:
@@ -1149,6 +1164,30 @@ def _get_context_budget(backend: str, max_tokens: int = 0) -> int:
     except Exception as e:
         _log.debug("Could not query engine context size: %s", e)
     return 0
+
+
+def _usage_context_window(backend: str, usage: dict | None = None,
+                          engine=None) -> int:
+    """The window a finished request ran against, for x_usage.context_window
+    (the clients' context bars). Ollama: the most num_ctx can grow to for
+    the model (_ollama_window, carried on the usage event). Local
+    engines: the configured cap, which is what /v1/models reports as
+    x_context_length and what the phone budgets against (the loaded tier
+    grows into it), else the loaded size. 0 = unknown; never raises."""
+    if backend == "ollama":
+        try:
+            return int((usage or {}).get("context_window") or 0)
+        except (TypeError, ValueError):
+            return 0
+    try:
+        eng = engine if engine is not None else _get_engine()
+        cap = getattr(eng, "_configured_num_ctx", None)
+        if isinstance(cap, (int, float)) and cap > 0:
+            return int(cap)
+        return int(eng.get_context_size() or 0)
+    except Exception as e:
+        _log.debug("context_window for usage unavailable: %s", e)
+        return 0
 
 
 def _clamp_max_tokens(messages, max_tokens: int, backend: str,
@@ -1566,6 +1605,9 @@ async def _stream_with_tools_impl(messages: list, model: str, max_tokens: int,
         # Loop continues with new generation round
 
     # ── Final events ──────────────────────────────────────────────────
+    # The window beside the count, so a client's context bar needs no guess
+    # about which tier/cap the request actually ran against.
+    total_usage["context_window"] = _usage_context_window(backend, usage)
     yield _make_sse_chunk(chat_id, model, {}, finish_reason=last_finish_reason,
                           extra={"x_usage": total_usage, "x_backend": backend})
     yield "data: [DONE]\n\n"
@@ -2397,6 +2439,7 @@ def create_app():
                     "prompt_tokens": prompt_tokens,
                     "completion_tokens": completion_tokens,
                     "total_tokens": prompt_tokens + completion_tokens,
+                    "context_window": _usage_context_window(backend, engine=engine),
                 },
                 "x_backend": backend,
             }

@@ -25,6 +25,7 @@ from core.inference import (ThinkFilter, compress_history,
 from core.prompts import build_assistant_prompt
 from core.knowledge import KnowledgeManager
 from core import harness
+from core import context_meter
 from core.agent_loop import (AgentRunner, RunConfig, RunControl, AutonomyLevel,
                              Decision, agent_reply_tokens)
 from core.sandbox.approvals import ApprovalMemory
@@ -268,12 +269,14 @@ def _handle_kb_command(args, km):
 
 def _glyphs():
     """Marks for the transcript, or plain ASCII when the console can't show them."""
-    marks = {"dot": "⏺", "elbow": "⎿", "think": "✻", "stop": "■", "more": "…"}
+    marks = {"dot": "⏺", "elbow": "⎿", "think": "✻", "stop": "■", "more": "…",
+             "bar_full": "█", "bar_empty": "░"}
     enc = getattr(sys.stdout, "encoding", None) or "utf-8"
     try:
         "".join(marks.values()).encode(enc)
     except (UnicodeError, LookupError):
-        marks = {"dot": "*", "elbow": "L", "think": "~", "stop": "#", "more": "..."}
+        marks = {"dot": "*", "elbow": "L", "think": "~", "stop": "#", "more": "...",
+                 "bar_full": "#", "bar_empty": "."}
     return marks
 
 
@@ -314,6 +317,11 @@ class _ConsoleHost:
         self.last_output = None  # (tool label, full output) of the last tool
         self.tokens = 0
         self._answered = None    # text typed as an approval answer, not echoed again
+        # The conversation's context use: {"used", "window", "left",
+        # "estimated"} from the agent loop's "context" event after every
+        # round. Kept across turns (it is the conversation's), reset by
+        # /clear and /load.
+        self.ctx = None
 
     # ── status line (main thread) ───────────────────────────────────────────
 
@@ -336,7 +344,54 @@ class _ConsoleHost:
         text = f"{self._phase}{self._g['more']} {_fmt_secs(time.monotonic() - self._phase_t0)}"
         if self.tokens:
             text += f" · {self.tokens} tok"
+        short = self.context_short()
+        if short:
+            text += f" · {short}"
         return text + " · esc to interrupt"
+
+    # ── context bar ─────────────────────────────────────────────────────────
+
+    def set_context(self, used, window, estimated=False):
+        m = context_meter.measure(used, window)
+        self.ctx = {"used": m["used"], "window": m["window"], "left": m["left"],
+                    "estimated": bool(estimated)}
+
+    def estimate_context(self, history, engine):
+        """An estimate for a conversation no turn has measured yet (a
+        loaded session): chars/4 over the history."""
+        try:
+            from core.inference import _count_tokens
+            window = int(engine.get_context_size() or 0)
+            self.set_context(_count_tokens(history), window, estimated=True)
+        except Exception:
+            self.ctx = None
+
+    def context_short(self) -> str:
+        """'ctx 12.3K/64K 19%' for the status line and the prompt."""
+        c = self.ctx
+        if not c or not c.get("used"):
+            return ""
+        approx = "~" if c.get("estimated") else ""
+        used = approx + context_meter.fmt_tokens(c["used"])
+        if not c.get("window"):
+            return f"ctx {used}"
+        m = context_meter.measure(c["used"], c["window"])
+        return f"ctx {used}/{context_meter.fmt_tokens(c['window'])} {round(m['frac'] * 100)}%"
+
+    def context_line(self, width: int = 24) -> str:
+        """The bar, colored by how full it is, and the full wording:
+        '  ██████░░░░░░  Context 12.3K / 64K (19%) - 51.7K left'."""
+        c = self.ctx
+        if not c or not c.get("used"):
+            return ""
+        m = context_meter.measure(c["used"], c.get("window"))
+        color = {"ok": Fore.GREEN, "warn": Fore.YELLOW, "full": Fore.RED}[context_meter.level(m["frac"])]
+        bar = context_meter.text_bar(c["used"], c.get("window"), width=width,
+                                     full=self._g.get("bar_full", "█"),
+                                     empty=self._g.get("bar_empty", "░"))
+        text = context_meter.summary(c["used"], c.get("window"), c.get("estimated"))
+        return (f"  {color}{bar}{Style.RESET_ALL}  {Style.DIM}{text}{Style.RESET_ALL}" if bar
+                else f"  {Style.DIM}{text}{Style.RESET_ALL}")
 
     def tick(self):
         """Redraw the one-line status while nothing else is being printed."""
@@ -408,6 +463,10 @@ class _ConsoleHost:
             self._set_phase("Thinking")
             return
         if k == "thinking_chunk":
+            return
+        if k == "context":
+            st = getattr(ev, "stats", None) or {}
+            self.set_context(st.get("used"), st.get("window"), st.get("estimated"))
             return
         self._clear_status()
         if k == "assistant_chunk":
@@ -900,7 +959,7 @@ _HELP_LINES = (
     "  Agent:    /run <goal>  (works through it on its own),  /autonomy manual|guided|full,  /plan on|off",
     "            /think (the last turn's reasoning),  /expand (the last tool output in full)",
     "  While it works: type a message + Enter to steer it; Esc or Ctrl+C interrupts and keeps the conversation",
-    "  Session:  /save [name], /load [name|#], /sessions, /export [path]",
+    "  Session:  /save [name], /load [name|#], /sessions, /export [path],  /usage (context used and left)",
     "  Pipeline: /mode <mode>, /attach <file>, /output <dir>, /open <file>",
     "  System:   /backend transformers|ollama|llama_cpp, /context STANDARD|HIGH, /ctx <num>, /health, /compile, /turboquant",
     "  Models:   /models (inventory), /models add <#> [name] [ctx]  (add an unconfigured GGUF)",
@@ -1085,6 +1144,9 @@ def run_assistant():
         try:
             return _drive_turn(runner, text, history, host, session_control)
         finally:
+            line = host.context_line()
+            if line:
+                print(line)
             for attr in session_state:
                 session_state[attr] = getattr(runner, attr, session_state[attr])
             # Typed, but the turn was interrupted before reading it.
@@ -1121,7 +1183,9 @@ def run_assistant():
                 print(f"{Fore.GREEN}  You: {user_input}{Style.RESET_ALL}\n")
             else:
                 cwd = os.getcwd()
-                user_input = input(f"{Fore.GREEN}assistant {Fore.WHITE}{cwd} > ").strip()
+                ctx_tag = host.context_short()
+                ctx_tag = f"{Style.DIM}[{ctx_tag}]{Style.RESET_ALL} " if ctx_tag else ""
+                user_input = input(f"{Fore.GREEN}assistant {ctx_tag}{Fore.WHITE}{cwd} > ").strip()
 
             if not user_input:
                 continue
@@ -1131,6 +1195,13 @@ def run_assistant():
 
             if user_input.lower() in ("/help", "/?"):
                 _print_help()
+                continue
+
+            if user_input.lower() == "/usage":
+                if host.ctx is None:
+                    host.estimate_context(history, engine)
+                print((host.context_line() or f"{Style.DIM}  Context: nothing in it yet"
+                       f"{Style.RESET_ALL}") + "\n")
                 continue
 
             if user_input.lower() == "/refresh":
@@ -1151,6 +1222,7 @@ def run_assistant():
             if user_input.lower() == "/clear":
                 history = [{"role": "system", "content": _build_system_prompt()}]
                 _first_message = True
+                host.ctx = None
                 # A new conversation: pinned notes and "always" approvals go too.
                 session_state.update(_notes=[], _repo_map="", _steer_log=[])
                 session_approvals = ApprovalMemory()
@@ -1170,6 +1242,7 @@ def run_assistant():
                 # Clear everything /clear does
                 history = [{"role": "system", "content": _build_system_prompt()}]
                 _first_message = True
+                host.ctx = None
                 # A new conversation: pinned notes and "always" approvals go too.
                 session_state.update(_notes=[], _repo_map="", _steer_log=[])
                 session_approvals = ApprovalMemory()
@@ -1242,6 +1315,10 @@ def run_assistant():
                     print(f"    output={p.max_output_tokens} history={p.max_history_tokens} "
                           f"knowledge={p.knowledge_token_budget} tools={p.tool_output_limit}{Style.RESET_ALL}\n")
                 else:
+                    if host.ctx is None:
+                        host.estimate_context(history, engine)
+                    if host.context_line():
+                        print(host.context_line())
                     name = get_context_profile_name()
                     p = get_context_profile()
                     profiles = ", ".join(CONTEXT_PROFILES.keys())
@@ -1475,6 +1552,7 @@ def run_assistant():
                 if state:
                     history = [{"role": "system", "content": _build_system_prompt()}] + state.messages
                     _first_message = False
+                    host.estimate_context(history, engine)
                     print(f"{Fore.CYAN}  Session loaded: {os.path.basename(path)} ({len(state.messages)} messages){Style.RESET_ALL}\n")
                 else:
                     print(f"{Fore.YELLOW}  Failed to load session.{Style.RESET_ALL}\n")

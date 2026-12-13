@@ -1856,7 +1856,33 @@ class AgentRunner:
         self._safe(lambda: self._learn_tok_scale(active, stats.get("prompt_tokens")))
         if self._native:
             self._last_calls = list(stats.get("tool_calls") or [])
-        return resp if isinstance(resp, str) and resp else "".join(parts)
+        resp = resp if isinstance(resp, str) and resp else "".join(parts)
+        self._safe(lambda: self._emit_context(active, resp, stats))
+        return resp
+
+    def _context_window(self) -> int:
+        """The window this run works in: the engine's, or the run's own
+        context_window when that is smaller."""
+        ctx, cw = self._engine_ctx(), self.config.context_window or 0
+        return min(ctx, cw) if ctx > 0 and cw > 0 else (ctx or cw)
+
+    def _emit_context(self, active, resp, stats) -> None:
+        """A "context" event after every round (tool-only rounds too, which
+        send no assistant_message): tokens the conversation now holds, the
+        window and what is left, for the hosts' context bars. Measured from
+        the engine's prompt + reply counts; estimated (chars/4, scaled by
+        what this model measured so far) when the engine reports none."""
+        from core import context_meter
+        used = context_meter.turn_used(stats)
+        estimated = used <= 0
+        if estimated:
+            from core.inference import _count_tokens
+            used = int(_count_tokens(active) * self._tok_scale) + len(resp or "") // 4
+        window = self._context_window() or int(stats.get("context_window") or 0)
+        m = context_meter.measure(used, window)
+        self.emit(AgentEvent("context", round=self._round, stats={
+            "used": m["used"], "window": m["window"], "left": m["left"],
+            "estimated": estimated}))
 
     def _on_action_complete(self, action, ok, pending_edits):
         """Auto-commit a successful edit; auto-revert this round's edits on a

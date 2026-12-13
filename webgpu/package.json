@@ -9,6 +9,7 @@
     "preview": "vite preview",
     "server": "tsx server/dev-server.ts",
     "typecheck": "tsc --noEmit",
+    "test:unit": "tsx --test tests/unit/context-meter.test.ts",
     "test:e2e": "playwright test",
     "test:e2e:headed": "playwright test --headed"
   },

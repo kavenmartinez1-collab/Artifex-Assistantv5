@@ -58,6 +58,7 @@ from core.config import (
     BASE_DIR,
 )
 from core.engine_factory import create_engine
+from core import context_meter
 from core.services import get_service
 from core.knowledge import KnowledgeManager
 from tools.tool_cache import SessionMap, clear_cache, update_session_map, maybe_cache_output
@@ -411,6 +412,11 @@ class ArtifexMainWindow(QMainWindow):
         self._auto_t0 = 0.0
         self._auto_tokens = 0
         self._auto_planned = False
+        # Context use per conversation, for the CTX meter: {"used",
+        # "window", "estimated"} or None. "chat" = the CHAT tab's history,
+        # "agent" = the AGENT tab's conversation (from the agent loop's
+        # "context" event after every round).
+        self._ctx_use = {"chat": None, "agent": None}
         self._auto_plan_noted = False
 
         # Backend switch in progress (BackendSwitchWorker): no generation
@@ -690,6 +696,7 @@ class ArtifexMainWindow(QMainWindow):
         # only invited typing into the wrong one.
         self._tabs.currentChanged.connect(
             lambda i: input_frame.setVisible(self._tabs.tabText(i) != "AGENT"))
+        self._tabs.currentChanged.connect(lambda _i: self._show_ctx())
 
         self._prompt_input = QPlainTextEdit()
         self._prompt_input.setPlaceholderText("Enter your message...")
@@ -953,12 +960,76 @@ class ArtifexMainWindow(QMainWindow):
         self._copy_btn.setProperty("class", "secondary")
         self._status_bar.addPermanentWidget(self._copy_btn)
 
+        # Context used by the conversation on screen (CHAT or AGENT tab):
+        # tokens in it / the model's window; the tooltip says what is left.
+        self._ctx_meter = HudMeter("CTX")
+        self._status_bar.addPermanentWidget(self._ctx_meter)
+        self._show_ctx()
+
         # Segmented VRAM / RAM / CPU meters, fed by _on_resource_sample
         self._meters = {}
         for key in ("VRAM", "RAM", "CPU"):
             meter = HudMeter(key)
             self._meters[key] = meter
             self._status_bar.addPermanentWidget(meter)
+
+    # ── context meter ──────────────────────────────────────────────────
+
+    def _ctx_tab(self) -> str:
+        tabs = getattr(self, "_tabs", None)
+        if tabs is not None and tabs.tabText(tabs.currentIndex()) == "AGENT":
+            return "agent"
+        return "chat"
+
+    def _set_ctx(self, which: str, used, window, estimated=False):
+        self._ctx_use[which] = (None if not used else
+                                {"used": int(used), "window": int(window or 0),
+                                 "estimated": bool(estimated)})
+        self._show_ctx()
+
+    def _engine_window(self) -> int:
+        try:
+            return int(self.engine.get_context_size() or 0) if self.engine else 0
+        except Exception:
+            return 0
+
+    def _estimate_chat_ctx(self):
+        """Chars/4 over the CHAT history, for a conversation no turn has
+        measured yet (a loaded session, a compacted history)."""
+        from core.inference import _count_tokens
+        used = _count_tokens(self.messages[1:]) if len(self.messages) > 1 else 0
+        self._set_ctx("chat", used, self._engine_window(), estimated=True)
+
+    def _note_chat_ctx(self):
+        """After a CHAT turn: the engine's prompt + reply counts for it."""
+        stats = getattr(self.engine, "_last_gen_stats", None) if self.engine else None
+        used = context_meter.turn_used(stats)
+        if used > 0:
+            # Ollama: no fixed window; its stats carry the most it can grow to.
+            self._set_ctx("chat", used, self._engine_window()
+                          or int((stats or {}).get("context_window") or 0))
+        else:
+            self._estimate_chat_ctx()
+
+    def _show_ctx(self):
+        meter = getattr(self, "_ctx_meter", None)
+        if meter is None:
+            return
+        which = self._ctx_tab()
+        tab = "AGENT" if which == "agent" else "CHAT"
+        c = self._ctx_use.get(which)
+        if not c:
+            meter.set_value(None, "--")
+            meter.setToolTip(f"Context ({tab} tab): nothing in this conversation yet")
+            return
+        m = context_meter.measure(c["used"], c["window"])
+        approx = "~" if c["estimated"] else ""
+        text = approx + context_meter.fmt_tokens(c["used"])
+        if c["window"]:
+            text += "/" + context_meter.fmt_tokens(c["window"])
+        meter.set_value(m["frac"], text)
+        meter.setToolTip(f"{context_meter.summary(c['used'], c['window'], c['estimated'])}"
+                         f"\n({tab} tab; tokens the model reads on the next turn)")
 
     # ═══════════════════════════════════════════════════════════════════
     # SIGNAL CONNECTIONS
@@ -1376,6 +1447,7 @@ class ArtifexMainWindow(QMainWindow):
 
     def _on_history_compacted(self, messages):
         self.messages = messages
+        self._estimate_chat_ctx()
         self._set_status(
             f"Context compacted: {len(self.messages)} messages kept")
 
@@ -1549,6 +1621,7 @@ class ArtifexMainWindow(QMainWindow):
             # then read as its own reply). No knowledge extraction and no
             # suggested actions from a half-written answer.
             history_after_cancel(self.messages, response)
+            self._note_chat_ctx()
             if self._current_bubble:
                 self._current_bubble.append_text(
                     "\n[cancelled]" if (response or "").strip() else "[cancelled]")
@@ -1556,6 +1629,7 @@ class ArtifexMainWindow(QMainWindow):
             return
 
         self.messages.append({"role": "assistant", "content": response})
+        self._note_chat_ctx()
 
         # Extract knowledge from AI response (matches old GUI)
         try:
@@ -2014,6 +2088,7 @@ class ArtifexMainWindow(QMainWindow):
             return
         self._drop_engine()
         self.messages = [{"role": "system", "content": "You are a helpful AI assistant."}]
+        self._set_ctx("chat", 0, 0)
         self._chat_view.clear_chat()
         self._thinking_output.clear()
         self._action_panel.setVisible(False)
@@ -2132,6 +2207,7 @@ class ArtifexMainWindow(QMainWindow):
                     content = msg.get("content", "")
                     bubble.add_text(content if isinstance(content, str) else str(content))
                 self._chat_view.scroll_to_bottom(force=True)
+                self._estimate_chat_ctx()
                 self._set_status(f"Session loaded: {session_name}")
             else:
                 self._set_status(f"Failed to load session: {session_name}")
@@ -2789,6 +2865,7 @@ class ArtifexMainWindow(QMainWindow):
         self._auto_last_text = ""
         self._auto_plan_noted = False
         self._auto_view.clear_chat()
+        self._set_ctx("agent", 0, 0)
         self._auto_status.setText(self._AUTO_READY)
         self._auto_input.setFocus()
 
@@ -2853,6 +2930,9 @@ class ArtifexMainWindow(QMainWindow):
             self._auto_finish_reply(ev)
             stats = getattr(ev, "stats", None) or {}
             self._auto_tokens += int(stats.get("completion_tokens") or 0)
+        elif k == "context":
+            st = getattr(ev, "stats", None) or {}
+            self._set_ctx("agent", st.get("used"), st.get("window"), st.get("estimated"))
         elif k == "action_proposed":
             self._auto_trim_bubble()
             risk = getattr(ev.decision, "risk_level", None)

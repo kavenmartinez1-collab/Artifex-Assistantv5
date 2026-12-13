@@ -164,6 +164,28 @@ class OllamaEngine(BaseEngine):
     # BaseEngine — STREAMING GENERATION
     # =========================================================================
 
+    def _done_stats(self, chunk, est_tokens, model_config) -> dict:
+        """Token counts from Ollama's final chunk, for the context bars.
+
+        prompt_eval_count counts only the tokens Ollama evaluated, so a
+        prompt mostly served from its cache reads low; the chars/4 estimate
+        of the whole prompt stands in when it is under half of that.
+        context_window is the most num_ctx can grow to for this model (the
+        per-request value is auto-sized to the prompt), kept out of
+        get_context_size() so compaction behaves as before."""
+        from core.ollama_ctx import compute_safe_ctx
+        prompt = int(chunk.get("prompt_eval_count") or 0)
+        if prompt < est_tokens // 2:
+            prompt = est_tokens
+        stats = {"prompt_tokens": prompt,
+                 "completion_tokens": int(chunk.get("eval_count") or 0),
+                 "finish_reason": chunk.get("done_reason") or "stop"}
+        try:
+            stats["context_window"] = int(compute_safe_ctx(self.model_name, 1 << 30, model_config))
+        except Exception:
+            pass
+        return stats
+
     def generate_streaming(self, messages, max_tokens, temperature,
                            on_token=None, on_complete=None,
                            enable_thinking=True,
@@ -186,6 +208,7 @@ class OllamaEngine(BaseEngine):
         ignored — Ollama has no per-request effort control.
         """
         self.load()
+        self._last_gen_stats = {}
 
         from core.config import get_ollama_model_config
         from core.ollama_ctx import compute_safe_ctx, estimate_prompt_tokens, should_disable_mmap
@@ -286,6 +309,8 @@ class OllamaEngine(BaseEngine):
                         if in_thinking:
                             if on_token:
                                 on_token("</think>")
+                        self._last_gen_stats = self._done_stats(
+                            chunk, est_tokens, model_config)
                         _elapsed = _time.perf_counter() - _t0
                         _gen_time = _time.perf_counter() - _first_token_t if _first_token_t else 0
                         _ttft = (_first_token_t - _t0) if _first_token_t else 0

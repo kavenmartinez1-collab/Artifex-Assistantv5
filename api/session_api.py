@@ -9,7 +9,7 @@ stable client-generated id and upserted after every exchange.
 
     GET    /v1/sessions          list metas, newest-updated first
     GET    /v1/sessions/{id}     full session (messages + meta)
-    PUT    /v1/sessions/{id}     upsert {messages, title?} — client sync
+    PUT    /v1/sessions/{id}     upsert {messages, title?, context?} — client sync
     DELETE /v1/sessions/{id}     remove
 
 Design notes:
@@ -25,6 +25,9 @@ Design notes:
   sync final content only.
 - Bounded: message count and byte size are capped per session, and the
   store prunes to the newest _MAX_SESSIONS on write.
+- `context` is the chat's last context-bar reading ({used, window, messages,
+  model, estimated}), so reopening a chat on any device shows how full it
+  was. Optional, sanitized to those fields, dropped when malformed.
 """
 from __future__ import annotations
 
@@ -54,10 +57,35 @@ class SessionUpsert(BaseModel):
     messages: list = Field(..., description="Full [{role, content}] history")
     title: Optional[str] = Field(None, max_length=120)
     model: Optional[str] = Field(None, max_length=80)
+    context: Optional[dict] = Field(
+        None, description="Last context reading: {used, window, messages, model, estimated}")
+
+
+def clean_context(ctx) -> dict | None:
+    """The stored shape of a context reading, or None. `used` = tokens the
+    conversation held after its last request, `window` = the context size it
+    ran against (0 = unknown), `messages` = the conversation length it
+    describes (so a client can tell a stale reading from a current one)."""
+    if not isinstance(ctx, dict):
+        return None
+    out = {}
+    for k in ("used", "window", "messages"):
+        v = ctx.get(k)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or v < 0:
+            if k == "used":
+                return None
+            v = 0
+        out[k] = int(min(v, 1 << 31))
+    m = ctx.get("model")
+    if isinstance(m, str) and m:
+        out["model"] = m[:80]
+    out["estimated"] = bool(ctx.get("estimated"))
+    return out
 
 
 def write_session(session_dir: str, session_id: str, messages: list,
-                  title: str | None = None, model: str | None = None) -> bool:
+                  title: str | None = None, model: str | None = None,
+                  context: dict | None = None) -> bool:
     """Programmatic upsert for server-side writers (chat jobs).
 
     Same semantics as PUT /v1/sessions/{id} — strips system messages,
@@ -81,6 +109,9 @@ def write_session(session_dir: str, session_id: str, messages: list,
             "updated": round(time.time(), 2),
             "messages": msgs,
         }
+        ctx = clean_context(context)
+        if ctx:
+            data["context"] = ctx
         raw = json.dumps(data, ensure_ascii=False)
         if len(raw.encode("utf-8")) > _MAX_BYTES:
             return False
@@ -185,6 +216,9 @@ def register_session_routes(app, check_auth, session_dir: str):
             "updated": round(time.time(), 2),
             "messages": messages,
         }
+        ctx = clean_context(body.context)
+        if ctx:
+            data["context"] = ctx
         raw = json.dumps(data, ensure_ascii=False)
         if len(raw.encode("utf-8")) > _MAX_BYTES:
             raise HTTPException(status_code=413, detail="Session too large")
