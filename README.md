@@ -81,6 +81,10 @@ avatar of your own:
    double-click **Artifex GUI.cmd** in the same folder (or **Artifex CLI.cmd**
    for the terminal version).
 
+The llama.cpp build setup installs (b12973) also runs **Qwen4** GGUFs. An
+install from before 2026-12-13 gets it from `setup.cmd` → **6 Run the install
+again**.
+
 **Optional extras**, any time later: double-click `setup.cmd` again. Once
 Artifex is installed it shows a short numbered menu (start Artifex, add an
 extra, phone access, exposure check); pick a number and it shows what it will

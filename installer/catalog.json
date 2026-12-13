@@ -2,17 +2,17 @@
   "_comment": "Every file the installer may download. Pinned: a fixed release tag or a Hugging Face commit, the exact size and the SHA-256, all stored HERE in the repo, so a swapped file on the server is refused rather than run. To add or bump an entry, take the digest from the GitHub release API (asset.digest) or the Hugging Face tree API at a commit (lfs.oid), never from the download itself.",
   "schema": 1,
   "llama_cpp": {
-    "_comment": "b12651 (commit f5e6915c2, 2026-11-23): the newest Windows build set; first with Inkling 2 Mini (inkling2_loop, merged in b12600) and a Windows ROCm build. The tagged v1.0.0 release has no Windows zips. Sizes and sha256 are GitHub's own asset digests (checked against the CPU zip downloaded 2026-11-23). v1.0 removed --no-mmap: use -lm dio.",
-    "tag": "b12651",
-    "base_url": "https://github.com/ggml-org/llama.cpp/releases/download/b12651/",
+    "_comment": "b12973 (commit 59b716523, 2026-12-03): the first builds with Qwen4 (qwen4exp arch + the qwen4 pre-tokenizer, merged in ggml-org/llama.cpp#33626 = b12969), so every install can run a Qwen4 GGUF. Checked 2026-12-13: every extra_flag in this catalog is in its llama-server --help, and a Qwen3.5 9B Q4_K_M and Inkling 2 Mini load and answer on it. It replaced b12651 (2026-11-23, the first with Inkling 2 Mini and a Windows ROCm build). The tagged v1.0.0 release has no Windows zips. Sizes and sha256 are GitHub's own asset digests (checked again 2026-12-13). v1.0 removed --no-mmap: use -lm dio.",
+    "tag": "b12973",
+    "base_url": "https://github.com/ggml-org/llama.cpp/releases/download/b12973/",
     "variants": {
       "cuda-13.5": {
         "label": "NVIDIA CUDA 13",
         "files": [
           {
-            "name": "llama-b12651-bin-win-cuda-13.5-x64.zip",
-            "size": 225702093,
-            "sha256": "5ad87e0771f3a129f6461b5fc706d8c2c5e5b71b2bd1f953a4221ca4d7797fef"
+            "name": "llama-b12973-bin-win-cuda-13.5-x64.zip",
+            "size": 234761071,
+            "sha256": "dc5f735d0804ce17ceae5bca3cf6becb22f165df28620ed6f343432ea2f67226"
           },
           {
             "name": "cudart-llama-bin-win-cuda-13.5-x64.zip",
@@ -25,9 +25,9 @@
         "label": "NVIDIA CUDA 12",
         "files": [
           {
-            "name": "llama-b12651-bin-win-cuda-12.4-x64.zip",
-            "size": 358031654,
-            "sha256": "1a6c090f76fab41260b5b7597c6fb1add1fad2efaac692ae2673a22366220a29"
+            "name": "llama-b12973-bin-win-cuda-12.4-x64.zip",
+            "size": 375547479,
+            "sha256": "a66111df88e53aef4cfb17309be34b5f368b8a072168efbf8764b49a7dff7aa2"
           },
           {
             "name": "cudart-llama-bin-win-cuda-12.4-x64.zip",
@@ -40,9 +40,9 @@
         "label": "Vulkan (AMD, Intel, or NVIDIA without a new enough driver)",
         "files": [
           {
-            "name": "llama-b12651-bin-win-vulkan-x64.zip",
-            "size": 38939211,
-            "sha256": "e58fa9a137d8046c69334005ad6fb3e904ddc7e56f2a61ad1b844335826ef3f4"
+            "name": "llama-b12973-bin-win-vulkan-x64.zip",
+            "size": 38599366,
+            "sha256": "773341304d3cec928b746586ecc2d7d08a8a03e12dbaef13bc01b5353b1de87e"
           }
         ]
       },
@@ -51,9 +51,9 @@
         "auto": false,
         "files": [
           {
-            "name": "llama-b12651-bin-win-rocm-10.0-x64.zip",
-            "size": 284457025,
-            "sha256": "2773845442fee43a21031f6d264bc1f41a870be7980892e2cd7a2d46cedc30bd"
+            "name": "llama-b12973-bin-win-rocm-10.0-x64.zip",
+            "size": 314779373,
+            "sha256": "4dd0d9d7f11d464c2f27d43a21428a2d4d381aa3def3dbd7c69359f9a3a0b924"
           }
         ]
       },
@@ -61,9 +61,9 @@
         "label": "CPU only",
         "files": [
           {
-            "name": "llama-b12651-bin-win-cpu-x64.zip",
-            "size": 25096571,
-            "sha256": "b2d794fa7587aba29f654d717ff9b73e31caeabf50a7766692903008bbe0855d"
+            "name": "llama-b12973-bin-win-cpu-x64.zip",
+            "size": 25598826,
+            "sha256": "617e10f8d9ad0029660fa2507c330e2141f98fb29c8712af6f4e4af7a2b3785f"
           }
         ]
       }
