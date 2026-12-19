@@ -300,6 +300,12 @@ class LlamaCppEngine(BaseEngine):
         # it lacks goes to the nearest one up (medium -> high), and a
         # thinking-off request on a reasoning_always entry asks for "off".
         self._reasoning_levels = [str(x).lower() for x in model_config.get("reasoning_levels") or []]
+        # Entry key "reasoning_off_level": what a thinking-off request asks for
+        # when the template has no off switch at all (Muse Glimmer 1.5: only
+        # low/medium/high/xhigh, anything else raises, and a missing effort
+        # means xhigh).  Use with reasoning_always so the short think block
+        # is dropped from the reply.
+        self._reasoning_off_level = str(model_config.get("reasoning_off_level") or "").strip().lower() or None
         # Entry key "keep_reasoning": the chat template renders earlier
         # turns' reasoning_content, so the agent loop sends each round's
         # thinking back with its turn (RunConfig.keep_reasoning_chars).
@@ -447,6 +453,8 @@ class LlamaCppEngine(BaseEngine):
             (lv for lv in levels if lv in ladder), key=ladder.index, default=levels[-1])
 
     def _effort_off(self):
+        if self._reasoning_off_level:
+            return self._reasoning_off_level
         return "off" if "off" in self._reasoning_levels else "none"
 
     def _default_reasoning_effort(self):

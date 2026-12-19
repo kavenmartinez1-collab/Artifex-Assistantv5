@@ -499,6 +499,39 @@ class TestEnableThinking(unittest.TestCase):
         # The default (no effort asked) is "medium" unless configured: sent as "high".
         self.assertEqual(kwargs_for(enable_thinking=True), {"reasoning_effort": "high"})
 
+    def test_reasoning_off_level_for_templates_without_off(self):
+        """Muse Glimmer 1.5's template accepts only low/medium/high/xhigh and
+        defaults to xhigh: a thinking-off request asks for the configured
+        lightest level instead of "none" (template error) or nothing (xhigh)."""
+        from core.engine_llama_cpp import LlamaCppEngine
+        engine = LlamaCppEngine("test", {"path": "/fake/model.gguf", "reasoning_always": True,
+                                         "reasoning_off_level": "low",
+                                         "reasoning_levels": ["low", "medium", "high", "xhigh"]})
+        engine._loaded = True
+        engine._base_url = "http://localhost:8081"
+        engine._is_server_healthy = lambda: True
+        chunks = [
+            b'data: {"choices":[{"delta":{"reasoning_content":"quick check"}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n',
+            b'data: [DONE]\n',
+        ]
+
+        def run(**kwargs):
+            mock_resp = MagicMock()
+            mock_resp.__enter__ = MagicMock(return_value=mock_resp)
+            mock_resp.__exit__ = MagicMock(return_value=False)
+            mock_resp.__iter__ = MagicMock(return_value=iter(list(chunks)))
+            with patch("core.engine_llama_cpp.urllib.request.urlopen", return_value=mock_resp) as m:
+                out = engine.generate_streaming([{"role": "user", "content": "hi"}], max_tokens=10,
+                                                temperature=0.7, **kwargs)
+            return out, json.loads(m.call_args[0][0].data.decode())["chat_template_kwargs"]
+
+        out, kw = run(enable_thinking=False)
+        self.assertEqual(kw, {"enable_thinking": False, "reasoning_effort": "low"})
+        self.assertEqual(out, "ok")
+        out, kw = run(enable_thinking=True, reasoning_effort="medium")
+        self.assertEqual(kw, {"reasoning_effort": "medium"})
+
     @patch("core.engine_llama_cpp.urllib.request.urlopen")
     def test_reasoning_content_wrapped_in_think_tags(self, mock_urlopen):
         """When llama-server emits reasoning_content, on_token receives <think> tags."""
