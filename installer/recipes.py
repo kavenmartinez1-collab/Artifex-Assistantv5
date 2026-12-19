@@ -18,6 +18,16 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CATALOG_PATH = os.path.join(HERE, "catalog.json")
 _HF = "https://huggingface.co/{repo}/resolve/{revision}/{file}"
 
+# THE switch for "Muse Glimmer 1.5 becomes the default when it fits".
+# OFF (False): a plain install (no --model, no --profile) picks exactly what
+# it picked before, and Glimmer is installed only when asked for by id or by
+# a profile. ON (True): a plain install on a PC whose card has the model's
+# min_vram_mb (and enough RAM) gets Glimmer, on its own pinned llama.cpp
+# build, instead of the usual pick; smaller PCs are unchanged. Leave it off
+# until Glimmer has passed a long local soak test.
+GLIMMER_DEFAULT_WHEN_IT_FITS = False
+GLIMMER_MODEL_ID = "muse-glimmer-1.5-30b-q4kxl"
+
 
 def load_catalog(path: str = CATALOG_PATH) -> dict:
     with open(path, encoding="utf-8") as f:
@@ -101,9 +111,23 @@ def _tier(catalog: dict, vram: int, p: dict = None) -> int:
     return max((m["min_vram_mb"] for m in _auto_models(catalog, vram, p)), default=-1)
 
 
+def _default_when_it_fits(catalog: dict, vram: int, p: dict = None) -> dict:
+    """The Glimmer catalog entry when GLIMMER_DEFAULT_WHEN_IT_FITS is on and
+    it fits this card and this RAM, else None. Never on the CPU."""
+    if not GLIMMER_DEFAULT_WHEN_IT_FITS or vram <= 0:
+        return None
+    m = next((m for m in catalog["chat_models"] if m["id"] == GLIMMER_MODEL_ID), None)
+    if m and m["min_vram_mb"] <= vram and _fits_ram(m, p, on_cpu=False):
+        return m
+    return None
+
+
 def choose_model(catalog: dict, variant: str, gpu, p: dict = None) -> dict:
     on_cpu = variant == "cpu" or not gpu
     vram = 0 if on_cpu else gpu["vram_mb"]
+    preferred = _default_when_it_fits(catalog, vram, p)
+    if preferred:
+        return preferred
     fits = _auto_models(catalog, vram, p, on_cpu)
     if not fits:                              # a very small PC: the smallest model, with a warning
         fits = [min((m for m in catalog["chat_models"] if m.get("auto", True)),
@@ -181,6 +205,34 @@ def _llama_cpp_build(catalog: dict, profile_id: str = None) -> dict:
     return (prof or {}).get("llama_cpp") or catalog["llama_cpp"]
 
 
+def model_build(catalog: dict, m: dict):
+    """The side-by-side llama.cpp build a catalog model runs on (its
+    "llama_cpp_build", from catalog["llama_cpp_builds"]), or None for a model
+    that uses the catalog-wide build."""
+    bid = m.get("llama_cpp_build")
+    if not bid:
+        return None
+    lc = (catalog.get("llama_cpp_builds") or {}).get(bid)
+    if not isinstance(lc, dict) or "variants" not in lc:
+        raise ValueError(f"catalog model {m.get('id')!r}: unknown llama_cpp_build {bid!r}")
+    return lc
+
+
+def _own_build(catalog: dict, models: list):
+    """The build a non-profile plan must use because its models name one, or
+    None. A model on its own build is installed alone: one plan unpacks one
+    llama.cpp, and the other models must not move onto that build."""
+    builds = [(m, model_build(catalog, m)) for m in models]
+    own = [(m, lc) for m, lc in builds if lc]
+    if not own:
+        return None
+    if len(own) < len(builds) or len({lc["tag"] for _, lc in own}) > 1:
+        m, lc = own[0]
+        raise ValueError(f"{m['label']} runs on its own llama.cpp build ({lc['tag']}, installed "
+                         f"beside the others); install it on its own: --model {m['id']}")
+    return own[0][1]
+
+
 def _build_number(tag: str) -> int:
     m = re.fullmatch(r"b(\d+)", str(tag or ""))
     return int(m.group(1)) if m else 0
@@ -206,9 +258,7 @@ def plan(p: dict, catalog: dict, root: str, model_id: str = None,
     lc = _llama_cpp_build(catalog, profile_id)
     v, gpu, why = choose_variant(p, dict(catalog, llama_cpp=lc))
     if variant:
-        if variant not in lc["variants"]:
-            raise ValueError(f"unknown backend variant {variant!r}")
-        v, why = variant, "chosen by you"
+        v, why = variant, "chosen by you"       # checked below, against the final build
     root = os.path.abspath(root)
     models_dir = os.path.abspath(models_dir) if models_dir else os.path.join(root, "models", "gguf")
     warnings = []
@@ -226,17 +276,29 @@ def plan(p: dict, catalog: dict, root: str, model_id: str = None,
     elif model_id:
         ids = [model_id] if isinstance(model_id, str) else list(dict.fromkeys(model_id))
         models = [_catalog_model(catalog, i) for i in ids]
+    else:
+        models = [choose_model(catalog, v, gpu, p)]
+        if not _fits_ram(models[0], p, v == "cpu" or not gpu):
+            warnings.append(f"this PC has {p.get('ram_mb', 0) / 1024:.1f} GB of RAM; even the smallest "
+                            f"model ({models[0]['label']}) may run slowly or not at all")
+    if not profile_id:
+        # A model pinned to its own llama.cpp build (Muse Glimmer 1.5) gets
+        # that build in a folder of its own; nothing else moves onto it.
+        own = _own_build(catalog, models)
+        if own is not None:
+            lc = own
+            v2, gpu, why2 = choose_variant(p, dict(catalog, llama_cpp=lc))
+            if not variant:
+                v, why = v2, why2
+    if v not in lc["variants"]:
+        raise ValueError(f"unknown backend variant {v!r}")
+    if model_id:
         have = gpu["vram_mb"] if (gpu and v != "cpu") else 0
         for m in models:
             if m["min_vram_mb"] > have:
                 warnings.append(f"{m['label']} is meant for about {m['min_vram_mb'] // 1000} GB of "
                                 f"video memory; {'this card has ' + format(have / 1024, '.1f') + ' GB' if have else 'this install runs on the CPU'}"
                                 ", so it may not load or will run slowly")
-    else:
-        models = [choose_model(catalog, v, gpu, p)]
-        if not _fits_ram(models[0], p, v == "cpu" or not gpu):
-            warnings.append(f"this PC has {p.get('ram_mb', 0) / 1024:.1f} GB of RAM; even the smallest "
-                            f"model ({models[0]['label']}) may run slowly or not at all")
     for m in models:
         engine_settings(m)          # a bad catalog entry stops here, before any download
         need = _build_number(m.get("min_llama_cpp"))
@@ -392,7 +454,8 @@ def find_existing(model: dict, search_dirs) -> str:
 # the two in step); anything else in "engine" is refused, so a catalog typo
 # can't silently write a setting the app never reads.
 ENGINE_KEYS = ("port", "health_timeout", "sampling", "reasoning_effort", "reasoning_always",
-               "reasoning_levels", "keep_reasoning", "native_tools", "coexists_with_orpheus")
+               "reasoning_levels", "reasoning_off_level", "keep_reasoning", "native_tools",
+               "coexists_with_orpheus")
 
 
 def engine_settings(m: dict) -> dict:

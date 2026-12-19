@@ -69,6 +69,77 @@
       }
     }
   },
+  "llama_cpp_builds": {
+    "_comment": "Side-by-side llama.cpp builds for chat models that name one with \"llama_cpp_build\". Such a model is installed on ITS build, unpacked into its own runtime/llama.cpp/<tag>-<variant> folder, and only its own config entry points there: the catalog-wide build above and every other model's entry stay as they are. Sizes and sha256 are GitHub's asset digests (releases API, asset.digest).",
+    "b12973": {
+      "_comment": "b12973 (commit 59b716523, 2026-12-03): the official release Muse Glimmer 1.5 was checked on, text only: its chat template, the reasoning split and native tool calls (the muse-glimmer architecture and its chat parser are upstream llama.cpp). Sizes and sha256 from the releases API asset digests, 2026-12-19.",
+      "tag": "b12973",
+      "base_url": "https://github.com/ggml-org/llama.cpp/releases/download/b12973/",
+      "variants": {
+        "cuda-13.5": {
+          "label": "NVIDIA CUDA 13",
+          "files": [
+            {
+              "name": "llama-b12973-bin-win-cuda-13.5-x64.zip",
+              "size": 234761071,
+              "sha256": "dc5f735d0804ce17ceae5bca3cf6becb22f165df28620ed6f343432ea2f67226"
+            },
+            {
+              "name": "cudart-llama-bin-win-cuda-13.5-x64.zip",
+              "size": 426314199,
+              "sha256": "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba"
+            }
+          ]
+        },
+        "cuda-12.4": {
+          "label": "NVIDIA CUDA 12",
+          "files": [
+            {
+              "name": "llama-b12973-bin-win-cuda-12.4-x64.zip",
+              "size": 375547479,
+              "sha256": "a66111df88e53aef4cfb17309be34b5f368b8a072168efbf8764b49a7dff7aa2"
+            },
+            {
+              "name": "cudart-llama-bin-win-cuda-12.4-x64.zip",
+              "size": 391443627,
+              "sha256": "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6"
+            }
+          ]
+        },
+        "vulkan": {
+          "label": "Vulkan (AMD, Intel, or NVIDIA without a new enough driver)",
+          "files": [
+            {
+              "name": "llama-b12973-bin-win-vulkan-x64.zip",
+              "size": 38599366,
+              "sha256": "773341304d3cec928b746586ecc2d7d08a8a03e12dbaef13bc01b5353b1de87e"
+            }
+          ]
+        },
+        "rocm-10.0": {
+          "label": "AMD ROCm 10 (opt-in: --variant rocm-10.0; never picked automatically)",
+          "auto": false,
+          "files": [
+            {
+              "name": "llama-b12973-bin-win-rocm-10.0-x64.zip",
+              "size": 314779373,
+              "sha256": "4dd0d9d7f11d464c2f27d43a21428a2d4d381aa3def3dbd7c69359f9a3a0b924"
+            }
+          ]
+        },
+        "cpu": {
+          "label": "CPU only",
+          "files": [
+            {
+              "name": "llama-b12973-bin-win-cpu-x64.zip",
+              "size": 25598826,
+              "sha256": "617e10f8d9ad0029660fa2507c330e2141f98fb29c8712af6f4e4af7a2b3785f"
+            }
+          ]
+        }
+      }
+    }
+  },
   "chat_models": [
     {
       "id": "qwen3.5-2b",
@@ -232,6 +303,61 @@
         "sha256": "233287272ec5ac39b4168677aba54a4c024f202410f5629fac1830e1059f8abb"
       },
       "_comment": "Opt-in (--model inkling-2-mini-iq4nl): needs llama.cpp b12600+ (inkling2_loop). Stock settings; no drafter (DSpark is an unmerged PR). The template ignores enable_thinking, so the server default is reasoning_effort none and reasoning_always keeps the reasoning parser on. KLD vs Q8_0 0.0125, top-1 95.9% (measured 2026-11-20). On two smaller cards it can be split, but that needs hand-placed layers."
+    },
+    {
+      "id": "muse-glimmer-1.5-30b-q4kxl",
+      "label": "Muse Glimmer 1.5 30B (dense thinking model for agents, native tools; one 20 GB+ card)",
+      "repo": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+      "revision": "29b3d2c34632b7d5f2df1a915c00cba1657d00b2",
+      "file": "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+      "size": 15686273120,
+      "sha256": "638bff03d01a73b9a6efb869f8044e629f42664e947d1fc41956cdc192d584fa",
+      "license": "Apache-2.0 (Meta's Muse Glimmer 1.5; Unsloth quantization)",
+      "min_vram_mb": 20000,
+      "min_ram_mb": 16000,
+      "min_llama_cpp": "b12973",
+      "llama_cpp_build": "b12973",
+      "auto": false,
+      "num_ctx": 65536,
+      "native_tools": true,
+      "extra_flags": [
+        "-fa",
+        "on",
+        "-ctk",
+        "q8_0",
+        "-ctv",
+        "q8_0",
+        "-np",
+        "1",
+        "--jinja",
+        "--reasoning-format",
+        "deepseek",
+        "--metrics",
+        "-lm",
+        "none",
+        "-ub",
+        "64"
+      ],
+      "_ub_comment": "-ub 64 is a deliberate stability default, not a speed setting: a larger prompt micro-batch (-ub 256) repeatedly knocked a GPU off the PCIe bus under this model on one test PC, while -ub 64 ran clean. It costs roughly 10% prompt-reading speed. Keep it in every Glimmer entry unless your own long runs show a bigger batch is safe.",
+      "engine": {
+        "reasoning_always": true,
+        "reasoning_levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "reasoning_off_level": "low",
+        "sampling": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 64,
+          "min_p": 0.0,
+          "_source": "Muse Glimmer 1.5 model card (unsloth/Muse-Glimmer-1.5-30B-GGUF README at the pinned revision)"
+        },
+        "keep_reasoning": true
+      },
+      "_comment": "Opt-in (--model muse-glimmer-1.5-30b-q4kxl; a plain install picks it only when recipes.GLIMMER_DEFAULT_WHEN_IT_FITS is on). Installed on its own llama.cpp build (llama_cpp_builds.b12973, unpacked beside the catalog-wide one; no other entry moves). Text only: image/video input needs llama.cpp b13489+ (ggml-org/llama.cpp#35153) and the mmproj file, neither installed here. The template has no thinking-off switch: reasoning_effort must be low, medium, high or xhigh (anything else, e.g. \"none\", is a template error = HTTP 500; no effort = xhigh), so reasoning_off_level sends \"low\" for a thinking-off request and reasoning_always keeps the parser on and drops that short think block from the reply. The template renders earlier turns' reasoning_content, hence keep_reasoning. -lm none: load into the GPU without keeping a memory-mapped copy of the 14.6 GB file resident in RAM. 64K context on one 20 GB+ card: KV is small for this model (13 of 52 layers are full attention), about 7 KB per token at q8. Pinned revision 29b3d2c3 (2026-12-18); size and sha256 from the Hugging Face tree API (lfs.oid) at that commit."
     }
   ],
   "allowed_hosts": [

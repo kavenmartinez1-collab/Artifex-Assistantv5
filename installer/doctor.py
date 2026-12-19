@@ -111,7 +111,9 @@ def check(root: str, p: dict = None, catalog: dict = None, gateway=_gateway_ok,
             out.append(_f(WARN, f"The install is incomplete or behind the catalog ({missing / 1024:.1f} GB to fetch)",
                           "menu option 6: Run the install again"))
         else:
-            out.append(_f(OK, f"llama.cpp {catalog['llama_cpp']['tag']} and the model files are in place"))
+            # The plan's own build: a profile's or a model's side-by-side one may differ
+            # from the catalog-wide tag.
+            out.append(_f(OK, f"llama.cpp {os.path.basename(pl['server_dir'])} and the model files are in place"))
     except ValueError as e:
         out.append(_f(WARN, f"Couldn't check the install against the catalog: {e}"))
     venv = os.path.join(root, "venv")

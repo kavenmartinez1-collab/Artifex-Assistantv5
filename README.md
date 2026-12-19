@@ -97,6 +97,7 @@ window, type `cmd`, press **Enter**, then type:
 | Make images, music, 3D | `setup pack create` |
 | Run AI in your web browser (Artifex Web, with Qwen3.5 2B) | `setup pack webgpu` |
 | A bigger, smarter model on one 12 GB+ card + 32 GB RAM (Qwen3.8-Flash-Next on Strata) | `setup pack strata` |
+| A strong thinking model for agents on one 20 GB+ card (Muse Glimmer 1.5 30B, text only) | `setup install --model muse-glimmer-1.5-30b-q4kxl` |
 | A talking hologram avatar on your phone (Holo tab, Orpheus + Piper voices, avatars from any photo) | `setup pack holo` |
 | Use it from your phone, safely | `setup remote setup` |
 | Check nothing is exposed to the internet | `setup remote check` |
@@ -300,6 +301,17 @@ are recognised by checksum, not name), `--model <id>`,
 `--variant cpu|vulkan|cuda-12.4|cuda-13.5|rocm-10.0` (ROCm is never picked on its own),
 `--models-dir D:\models` (put the model files on another drive),
 `--no-gui` (skip the desktop GUI, ~100 MB), `--yes` (don't ask).
+
+**Muse Glimmer 1.5 30B** (Meta, Apache-2.0; 14.6 GB, Unsloth UD-Q4_K_XL) is
+opt-in: `--model muse-glimmer-1.5-30b-q4kxl`, for one card with 20 GB+ of video
+memory (64K context). It runs on its own pinned llama.cpp build (b12973), which
+the installer unpacks in a folder of its own beside the main one; only
+Glimmer's entry points there, nothing else moves. Text only (images and video
+need a newer llama.cpp). Its entry uses `-ub 64` on purpose: a bigger prompt
+micro-batch knocked a GPU off the PCIe bus under this model on a test PC; the
+small one costs roughly 10% prompt-reading speed. Its chat template has no
+"thinking off", so a thinking-off request asks for the lowest effort ("low")
+and the short think block is dropped from the reply.
 
 #### Packs (optional extras)
 
