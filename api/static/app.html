@@ -66,8 +66,11 @@
     --sal: env(safe-area-inset-left); --sar: env(safe-area-inset-right);
     --gut: 10px;   /* horizontal gutter; every px counts at 390 CSS px wide */
     --tap: 44px;   /* minimum touch target */
-    --kb: 0px;     /* on-screen keyboard height, set from visualViewport */
+    --vvh: 100dvh; /* visible height and top of the page, set from visualViewport */
+    --vvt: 0px;
   }
+  /* Keyboard up: the home-indicator inset is under the keys, not under the composer. */
+  html.kb-open { --sab: 0px; }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html { -webkit-text-size-adjust: 100%; }   /* no landscape text inflation */
   html, body {
@@ -80,10 +83,18 @@
     font: 15px/1.45 -apple-system, "Segoe UI", Roboto, sans-serif;
     display: flex; flex-direction: column;
     /* dvh, never vh: mobile Safari's vh is the URL-bar-collapsed height, so a
-       vh-sized shell puts the composer behind the browser chrome. --kb then
-       shrinks the shell when the on-screen keyboard opens. */
+       vh-sized shell puts the composer behind the browser chrome. This is the
+       fallback; with visualViewport the shell is pinned to it (below). */
     height: 100dvh;
-    height: calc(100dvh - var(--kb));
+  }
+  /* Shell pinned to the VISUAL viewport = exactly the part of the page that is
+     on screen, above the on-screen keyboard. Set by keyboardInset(). It does
+     not depend on how a browser reports innerHeight or dvh while the keyboard
+     is open (that arithmetic broke on an iOS update: the composer jumped under
+     the address bar or stayed behind the keys). */
+  html.vv-pin body {
+    position: fixed; left: 0; right: 0;
+    top: var(--vvt); height: var(--vvh);
   }
   /* Touch ergonomics: kill the 300 ms double-tap zoom delay and give a press
      state, since a finger has no hover to fall back on. */
@@ -5488,33 +5499,60 @@ $("agent-msg").addEventListener("keydown", function (e) {
 $("api-key").addEventListener("change", () => store.save());
 
 // ── On-screen keyboard ───────────────────────────────────
-// iOS Safari does not shrink the layout viewport when the keyboard opens, so
-// a 100dvh shell keeps its full height and the composer ends up underneath
-// the keys. visualViewport reports the real visible box; --kb shortens the
-// shell by the difference, but only while a field is focused (offsetTop is
-// also non-zero when the user pinch-zooms, which must not shrink anything).
+// iOS Safari does not shrink the layout viewport when the keyboard opens, and
+// it pans the page to bring the focused field into view. visualViewport
+// reports the box that is really on screen (height + offsetTop), so the shell
+// is pinned to exactly that box: header at its top, composer at its bottom,
+// just above the keys. The earlier version subtracted a keyboard height
+// computed from window.innerHeight from a 100dvh shell; after an iOS update
+// those two no longer agreed with the keyboard up and the composer ended up
+// under the address bar or behind the keyboard.
 (function keyboardInset() {
   const vv = window.visualViewport;
   if (!vv) return;
+  const root = document.documentElement;
   const FIELD = /^(TEXTAREA|INPUT|SELECT)$/;
+  let lastH = -1, lastT = -1;
   const apply = () => {
+    // Pinch-zoom shrinks the visual viewport too: leave the layout alone then.
+    if (vv.scale && Math.abs(vv.scale - 1) > 0.02) return;
+    const h = Math.round(vv.height), t = Math.max(0, Math.round(vv.offsetTop));
+    if (h < 120) return;                          // mid-rotation junk value
     const a = document.activeElement;
-    const focused = a && FIELD.test(a.tagName);
-    const gap = window.innerHeight - vv.height - vv.offsetTop;
-    const kb = (focused && gap > 60) ? Math.round(gap) : 0;
+    const focused = !!a && FIELD.test(a.tagName);
+    const full = Math.max(window.innerHeight || 0, root.clientHeight || 0);
+    root.classList.toggle("kb-open", focused && full - h > 120);
+    if (h === lastH && t === lastT) return;
+    lastH = h; lastT = t;
     const box = activeTab === "agent" ? $("agent-scroll") : messagesDiv;
     const wasPinned = isPinned(box);              // measure before resizing
-    document.documentElement.style.setProperty("--kb", kb + "px");
+    root.style.setProperty("--vvh", h + "px");
+    root.style.setProperty("--vvt", t + "px");
+    root.classList.add("vv-pin");
     if (wasPinned) pinTo(box);                    // never yank a scrolled-up reader
     updateToBottom();
   };
+  // iOS does not always send a last visualViewport event when the keyboard
+  // animation ends, so re-measure every frame for a short while after
+  // anything that can move the keyboard.
+  let raf = 0, until = 0;
+  const settle = (ms) => {
+    until = Math.max(until, performance.now() + ms);
+    if (raf) return;
+    const tick = () => {
+      apply();
+      raf = performance.now() < until ? requestAnimationFrame(tick) : 0;
+    };
+    raf = requestAnimationFrame(tick);
+  };
   vv.addEventListener("resize", apply);
   vv.addEventListener("scroll", apply);
-  document.addEventListener("focusin", apply);
-  document.addEventListener("focusout", () => {
-    // Blur first, then re-measure: the keyboard is on its way out.
-    setTimeout(apply, 50);
-  });
+  window.addEventListener("resize", apply);
+  window.addEventListener("orientationchange", () => settle(900));
+  window.addEventListener("pageshow", () => settle(400));
+  document.addEventListener("focusin", () => settle(900));
+  document.addEventListener("focusout", () => settle(900));
+  apply();
 })();
 
 // ── Boot ─────────────────────────────────────────────────
