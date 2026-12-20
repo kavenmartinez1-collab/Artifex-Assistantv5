@@ -1599,6 +1599,7 @@ const CTX_RUNGS = [16384, 32768, 49152, 65536, 98304, 131072, 196608, 262144];
 const AGENT_SEG_MAX = 5;        // buttons a phone-width segmented control fits
 const modelCtxCaps = {};
 const modelVision = {};   // id -> true when /v1/models lists "vision" (llama.cpp: --mmproj)
+const modelVisionEntry = {};   // id -> the entry that takes this model's image turns, if the server names one
 const modelNativeTools = {};   // id -> true: the server sends real tool definitions (no @search prompt)
 function ctxLabel(v) { return Math.round(v / 1024) + "k"; }
 function ctxRungsFor(cap) {
@@ -1869,6 +1870,7 @@ async function loadModels() {
     if (!chosen && m.x_active) chosen = m.id;
     modelCtxCaps[m.id] = m.x_context_length || 0;
     modelVision[m.id] = (m.x_capabilities || []).includes("vision");
+    modelVisionEntry[m.id] = m.x_vision_entry || "";
     modelNativeTools[m.id] = (m.x_capabilities || []).includes("native_tools");
     sel.appendChild(o);
   }
@@ -2740,8 +2742,14 @@ async function autoCompact(signal, onStatus) {
 // from /v1/models, never hardcoded: a renamed config entry used to leave this
 // pointing at a model that no longer existed (400 "not in llama.cpp config").
 // Prefer an entry named *vision* (projector on the GPU), else any vision model.
-function visionFallbackModel() {
+function visionFallbackModel(selected) {
   const ids = Object.keys(modelVision).filter(id => modelVision[id]);
+  // The selected model's own seeing entry first (the one the server names
+  // for it, or "<name>-vision"), so a photo sent to a big text model is not
+  // answered by whichever vision model happens to be listed first.
+  for (const own of [modelVisionEntry[selected], selected ? selected + "-vision" : ""]) {
+    if (own && ids.indexOf(own) >= 0) return own;
+  }
   return ids.find(id => id.toLowerCase().indexOf("vision") >= 0) || ids[0] || undefined;
 }
 const MAX_IMAGES = 4;
@@ -3055,7 +3063,7 @@ function buildChatPayload() {
   if (outgoingHasImage && !isVisionModel(selected) && !H) {
     // Non-vision models can't see images — force the vision model for this
     // one request without touching the user's dropdown.
-    model = visionFallbackModel() || selected;
+    model = visionFallbackModel(selected) || selected;
     visionOverride = true;
   }
   return {

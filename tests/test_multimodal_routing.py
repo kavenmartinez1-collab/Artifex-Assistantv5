@@ -312,5 +312,72 @@ class TestSetActiveModelLogging(unittest.TestCase):
             cfg._active_backend = original_backend
 
 
+class TestExternalLauncherVisionEntries(unittest.TestCase):
+    """A launch whose flags live in an external_launcher script shows no
+    --mmproj here, so it declares "vision": true; and an image sent to a
+    text model goes to THAT model's own vision entry ("vision_entry", or
+    "<name>-vision") rather than to whichever seeing entry sorts first.
+    Before this, an image request naming such a vision entry was rerouted
+    to the alphabetically first --mmproj entry, however small."""
+
+    _MODELS = {
+        "aaa-small-vl": {"extra_flags": ["--mmproj", "/path/proj.gguf"]},
+        "big": {"external_launcher": ["run"], "vision_entry": "big-sees"},
+        "big-256k": {"external_launcher": ["run"], "vision_entry": "big-sees"},
+        "big-sees": {"external_launcher": ["run"], "vision": True},
+        "other": {"external_launcher": ["run"]},
+        "other-vision": {"external_launcher": ["run"], "vision": True},
+        "lost": {"external_launcher": ["run"], "vision_entry": "other"},
+    }
+
+    def _resolve(self, name, has_images=True):
+        from api.server import _resolve_model_for_request
+        with patch("core.config.refresh_ollama_models"), \
+             patch("core.config.get_llama_cpp_models",
+                   return_value=dict(self._MODELS)):
+            return _resolve_model_for_request(
+                name, has_images=has_images, backend="llama_cpp")
+
+    def test_declared_vision_entry_keeps_its_own_images(self):
+        self.assertEqual(self._resolve("big-sees"), "big-sees")
+        self.assertEqual(self._resolve("other-vision"), "other-vision")
+
+    def test_text_model_images_go_to_its_named_vision_entry(self):
+        self.assertEqual(self._resolve("big"), "big-sees")
+        self.assertEqual(self._resolve("big-256k"), "big-sees")
+
+    def test_text_model_images_go_to_the_name_sibling(self):
+        self.assertEqual(self._resolve("other"), "other-vision")
+
+    def test_a_vision_entry_that_cannot_see_is_ignored(self):
+        # "lost" names "other", a text launch: fall back to the generic pick.
+        self.assertEqual(self._resolve("lost"), "aaa-small-vl")
+
+    def test_text_requests_are_never_rerouted(self):
+        self.assertEqual(self._resolve("big", has_images=False), "big")
+
+    def test_generic_pick_is_unchanged_without_a_preference(self):
+        from api.server import _pick_vision_model
+        with patch("core.config.refresh_ollama_models"), \
+             patch("core.config.get_llama_cpp_models",
+                   return_value=dict(self._MODELS)):
+            self.assertEqual(_pick_vision_model("llama_cpp"), "aaa-small-vl")
+
+    def test_capabilities_list_vision_for_a_declared_entry(self):
+        from core.model_discovery import _classify_capabilities
+        self.assertIn("vision", _classify_capabilities(
+            "big-sees", llama_cpp_config=self._MODELS["big-sees"]))
+        self.assertNotIn("vision", _classify_capabilities(
+            "big", llama_cpp_config=self._MODELS["big"]))
+
+    def test_phone_prefers_the_selected_models_own_vision_entry(self):
+        import pathlib
+        html = (pathlib.Path(__file__).resolve().parents[1]
+                / "api" / "static" / "app.html").read_text(encoding="utf-8")
+        self.assertIn("function visionFallbackModel(selected)", html)
+        self.assertIn("visionFallbackModel(selected) || selected", html)
+        self.assertIn("m.x_vision_entry", html)
+
+
 if __name__ == "__main__":
     unittest.main()

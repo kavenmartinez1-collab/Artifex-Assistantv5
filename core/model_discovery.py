@@ -50,7 +50,9 @@ def _classify_capabilities(
     # accept image inputs.  Trust it before falling back to name guesses.
     if llama_cpp_config:
         flags = llama_cpp_config.get("extra_flags") or []
-        if "--mmproj" in flags:
+        # Entry key "vision": true says the same for a launch whose flags
+        # live in an external_launcher script, where no --mmproj is visible.
+        if "--mmproj" in flags or llama_cpp_config.get("vision") is True:
             has_vision = True
     if not has_vision:
         for p in _VISION_PATTERNS:
@@ -186,6 +188,9 @@ def _discover_llama_cpp() -> list[dict]:
             "context_length": ctx_len,
             "recommended_max_completion": _compute_recommended_max_completion(ctx_len),
             "image_token_cost_per_megapixel": img_cost,
+            # Entry key "vision_entry": the entry that takes this model's
+            # image turns (a text launch naming its seeing sibling).
+            "vision_entry": mcfg.get("vision_entry") or None,
         })
     return models
 

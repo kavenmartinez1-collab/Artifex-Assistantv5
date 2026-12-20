@@ -536,8 +536,23 @@ def _validate_reasoning_effort(value):
     return None
 
 
-def _pick_vision_model(backend: str) -> str | None:
+def _lcpp_entry_sees(cfg: dict | None) -> bool:
+    """True when a llama_cpp_config.json entry launches a server that takes
+    image input: '--mmproj' in its extra_flags, or the entry key
+    "vision": true for a launch whose flags live in an external_launcher
+    script (where no --mmproj is visible to this process)."""
+    cfg = cfg or {}
+    return "--mmproj" in (cfg.get("extra_flags") or []) or cfg.get("vision") is True
+
+
+def _pick_vision_model(backend: str, prefer: str | None = None) -> str | None:
     """Find a vision-capable model installed on `backend`.
+
+    `prefer` (llama_cpp): the model the request named. Its own vision entry
+    wins over the generic pick: the entry key "vision_entry" if it names a
+    seeing entry, else "<name>-vision" (the name the installer's vision pack
+    gives the sibling). Without this an image sent to a big text model was
+    answered by whichever seeing entry sorted first, however small.
 
     Looks at the backend's own model registry — never returns a name from
     a different backend's registry, since the caller routes the request
@@ -566,10 +581,11 @@ def _pick_vision_model(backend: str) -> str | None:
         # --mmproj is the explicit "this launch can do vision" signal in
         # llama_cpp_config.json. Pick from that set first; only fall back
         # to name patterns if no entry advertises mmproj.
-        mmproj_names = [
-            n for n, cfg in lcpp.items()
-            if "--mmproj" in (cfg.get("extra_flags") or [])
-        ]
+        mmproj_names = [n for n, cfg in lcpp.items() if _lcpp_entry_sees(cfg)]
+        if prefer and prefer in lcpp:
+            for own in (lcpp[prefer].get("vision_entry") or "", prefer + "-vision"):
+                if own and own != prefer and own in mmproj_names:
+                    return own
         if mmproj_names:
             instruct = sorted(n for n in mmproj_names if "instruct" in n.lower())
             return instruct[0] if instruct else sorted(mmproj_names)[0]
@@ -675,13 +691,10 @@ def _resolve_model_for_request(requested, has_images: bool, backend: str) -> str
             # An explicitly named text-only launch (no --mmproj) can't take
             # image input — llama-server 500s on it. Reroute to the vision
             # sibling instead of forwarding a doomed request.
-            flags = lcpp_models[requested].get("extra_flags") or []
-            if has_images and "--mmproj" not in flags:
-                picked = _pick_vision_model("llama_cpp")
-                picked_flags = (
-                    (lcpp_models.get(picked) or {}).get("extra_flags") or []
-                )
-                if picked and picked != requested and "--mmproj" in picked_flags:
+            if has_images and not _lcpp_entry_sees(lcpp_models[requested]):
+                picked = _pick_vision_model("llama_cpp", prefer=requested)
+                if (picked and picked != requested
+                        and _lcpp_entry_sees(lcpp_models.get(picked))):
                     _log.info(
                         "Rerouting image request: '%s' has no --mmproj; "
                         "using '%s' instead", requested, picked,
@@ -2148,6 +2161,9 @@ def create_app():
                 "owned_by": "local",
                 "x_backend": m["backend"],
                 "x_capabilities": m.get("capabilities", ["text"]),
+                # The entry that takes this model's image turns, when its
+                # config names one ("vision_entry"); else null.
+                "x_vision_entry": m.get("vision_entry") or None,
                 "x_size": m.get("size", 0),
                 # Model's max input+output token capacity.  Name matches
                 # GGUF metadata convention (general.context_length).
