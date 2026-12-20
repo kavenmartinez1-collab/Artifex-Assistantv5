@@ -420,5 +420,61 @@ class TestTensorSplitEstimate:
         assert split == pytest.approx(full * (5 / 16))
 
 
+# ── launch_ctx_for_choice ──────────────────────────────────────────────
+
+
+class TestLaunchCtxForChoice:
+    """The context a client asks for is a floor under the automatic tier."""
+
+    def test_no_choice_keeps_the_automatic_tier(self):
+        from core.engine_llama_cpp import launch_ctx_for_choice
+        assert launch_ctx_for_choice(None, 64_000, 131_072) == 64_000
+        assert launch_ctx_for_choice(None, None, 131_072) is None
+
+    def test_full_means_the_configured_cap(self):
+        from core.engine_llama_cpp import launch_ctx_for_choice
+        # A short chat that fits the 64000 tier still loads the whole window.
+        assert launch_ctx_for_choice(0, 64_000, 262_144) == 262_144
+        assert launch_ctx_for_choice(0, 32_000, 131_072) == 131_072
+
+    def test_a_chosen_size_is_a_floor_not_a_ceiling(self):
+        from core.engine_llama_cpp import launch_ctx_for_choice
+        assert launch_ctx_for_choice(65_536, 32_000, 262_144) == 65_536
+        # The conversation needs more than the choice: it gets what it needs.
+        assert launch_ctx_for_choice(32_768, 128_000, 262_144) == 128_000
+
+    def test_choice_above_the_cap_is_clamped(self):
+        from core.engine_llama_cpp import launch_ctx_for_choice
+        # A rung picked for a big model, sent to a 16384-ctx vision entry.
+        assert launch_ctx_for_choice(262_144, 16_384, 16_384) == 16_384
+
+    def test_full_without_a_known_cap_changes_nothing(self):
+        from core.engine_llama_cpp import launch_ctx_for_choice
+        assert launch_ctx_for_choice(0, 64_000, None) == 64_000
+        assert launch_ctx_for_choice(0, 64_000, 0) == 64_000
+
+    def test_negative_choice_is_ignored(self):
+        from core.engine_llama_cpp import launch_ctx_for_choice
+        assert launch_ctx_for_choice(-1, 64_000, 131_072) == 64_000
+
+    def test_request_models_accept_the_field(self):
+        from api.chat_jobs import ChatJobRequest
+        from api.server import ChatCompletionRequest
+        msgs = [{"role": "user", "content": "hi"}]
+        assert ChatJobRequest(messages=msgs).engine_ctx is None
+        assert ChatJobRequest(messages=msgs, engine_ctx=0).engine_ctx == 0
+        assert ChatCompletionRequest(messages=msgs, engine_ctx=131072).engine_ctx == 131072
+        with pytest.raises(Exception):
+            ChatJobRequest(messages=msgs, engine_ctx=-5)
+
+    def test_phone_sends_the_engine_choice_with_chat(self):
+        """The page must put engine_ctx in both chat request bodies."""
+        import pathlib
+        html = (pathlib.Path(__file__).resolve().parents[1]
+                / "api" / "static" / "app.html").read_text(encoding="utf-8")
+        assert "function engineCtxChoice()" in html
+        assert html.count("engine_ctx: base.engine_ctx") == 2
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

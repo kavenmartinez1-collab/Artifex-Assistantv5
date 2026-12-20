@@ -155,6 +155,40 @@ def pick_ctx_tier(needed_tokens: int, max_cap: int | None = None) -> int:
     return candidates[-1]
 
 
+def launch_ctx_for_choice(choice: int | None, auto_tier: int | None,
+                          max_cap: int | None = None) -> int | None:
+    """Launch ctx for a request whose client named the context it wants.
+
+    The phone's ENGINE setting ("ctx 32k" ... "ctx full") used to matter only
+    when Reload was tapped: every chat still got the smallest tier that fit
+    it, so a user who had chosen the full window saw a 64000 launch, a
+    relaunch (and a re-read of the whole conversation) once the chat outgrew
+    it, and the small tier again after every idle unload.
+
+    The choice is a FLOOR, not an exact size: a request that needs more than
+    the chosen window still gets the tier that fits it.
+
+    Args:
+        choice: None = the client did not say (auto tiers, as before);
+                0 = the model's full configured context; N > 0 = at least N.
+        auto_tier: What pick_ctx_tier() chose for this request.
+        max_cap: The entry's num_ctx; the result never exceeds it.
+
+    Returns:
+        The ctx to launch at (auto_tier unchanged when there is no choice).
+    """
+    if choice is None or choice < 0:
+        return auto_tier
+    cap = int(max_cap) if max_cap and max_cap > 0 else 0
+    if choice == 0:
+        if not cap:
+            return auto_tier        # "full" of an unknown cap: nothing to pin to
+        want = cap
+    else:
+        want = min(int(choice), cap) if cap else int(choice)
+    return max(int(auto_tier or 0), want)
+
+
 def _read_gguf_kv_params(gguf_path: str) -> dict | None:
     """Read KV-cache-relevant architecture params from a GGUF file header.
 

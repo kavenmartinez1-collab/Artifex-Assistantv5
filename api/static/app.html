@@ -1219,7 +1219,7 @@
       <button class="btn" id="engine-reload-btn" onclick="reloadEngine()">Reload</button>
     </div>
     <button class="btn hidden" id="engine-jump" style="margin-top:8px">Go to the live run</button>
-    <div class="hint" id="engine-reload-hint">Reload relaunches llama-server at the chosen context. Smaller = faster prefill; bigger = longer conversations. Takes 30-60 s.</div>
+    <div class="hint" id="engine-reload-hint">Chats load the model with at least the chosen context ("full" = the model's whole window) and grow it only if a conversation needs more. Reload applies the choice right now, exactly (also to go smaller). Takes 30-60 s.</div>
   </div>
   <div class="panel">
     <div class="pt">MODELS</div>
@@ -3066,10 +3066,24 @@ function buildChatPayload() {
     max_tokens: H ? HOLO_MAX_TOKENS : Math.max(64, Math.min(32768, parseInt($("max-tokens").value) || 12288)),
     // thinking would eat the short spoken budget before any answer
     reasoning_effort: H ? "low" : currentEffort(),
+    // the ENGINE context chosen in Settings; Holo's small brain picks its own
+    engine_ctx: H ? undefined : engineCtxChoice(),
     // the conversation stays recorded under the Chat tab's model
     session_model: H ? ($("model-select").value || undefined) : undefined,
     visionOverride: visionOverride,   // internal — not sent in the body
   };
+}
+// The ENGINE context choice (Settings), sent with every chat turn so the
+// server loads at least that window: 0 = the model's full context, N = at
+// least N tokens. It used to apply only when Reload was tapped; each chat
+// otherwise got the smallest tier that fit it, whatever was chosen here.
+// undefined (not sent) when this phone cannot see the control.
+function engineCtxChoice() {
+  if (!phoneToolsFull) return undefined;
+  const v = $("engine-ctx").value;
+  if (v === "") return 0;
+  const n = parseInt(v, 10);
+  return n > 0 ? n : undefined;
 }
 const HOLO_MAX_TOKENS = 1024;
 const HOLO_PROMPT = "\n\nYou are speaking through a holographic avatar and your words may be read " +
@@ -3092,6 +3106,7 @@ async function startChatJob(base, signal, retried) {
       temperature: base.temperature,
       max_tokens: base.max_tokens,
       reasoning_effort: base.reasoning_effort,
+      engine_ctx: base.engine_ctx,
       session_model: base.session_model,
     }),
   });
@@ -3138,6 +3153,7 @@ async function streamDirect(base, onPayload, signal) {
       web_tools: base.web_tools,
       temperature: base.temperature,
       max_tokens: base.max_tokens,
+      engine_ctx: base.engine_ctx,
       options: { reasoning_effort: base.reasoning_effort },
     }),
   });

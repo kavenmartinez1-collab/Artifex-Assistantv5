@@ -80,6 +80,10 @@ class ChatJobRequest(BaseModel):
     max_tokens: Optional[int] = Field(12288, ge=64, le=32768)
     temperature: Optional[float] = Field(0.7, ge=0.0, le=2.0)
     reasoning_effort: Optional[str] = None
+    # The context the client wants the engine loaded with: 0 = the model's
+    # full configured context, N = at least N tokens, omitted = the server
+    # picks the smallest tier that fits (core.engine_llama_cpp.launch_ctx_for_choice).
+    engine_ctx: Optional[int] = Field(None, ge=0, le=1048576)
     # The model the session is recorded under, when the turn ran on another
     # (the phone's Holo tab talks through its own small brain).
     session_model: Optional[str] = None

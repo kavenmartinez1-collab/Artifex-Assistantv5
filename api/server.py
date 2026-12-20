@@ -155,6 +155,12 @@ class ChatCompletionRequest(BaseModel):
     stream: Optional[bool] = False
     options: Optional[dict] = None
     web_tools: Optional[bool] = False
+    engine_ctx: Optional[int] = Field(
+        None, ge=0, le=1048576,
+        description=(
+            "llama.cpp only: the context the engine should be loaded with for "
+            "this request. 0 = the model's full configured context, N = at "
+            "least N tokens. Omitted = the smallest tier that fits the request."))
     grammar: Optional[str] = Field(None, description="GBNF grammar string for constrained generation (llama.cpp only)")
     response_format: Optional[dict] = Field(None, description="Response format constraint, e.g. {\"type\": \"json_object\"} or {\"type\": \"json_schema\", \"json_schema\": {...}}")
     backend: Optional[Literal["ollama", "transformers", "llama_cpp", "claude_cli"]] = Field(
@@ -1911,6 +1917,12 @@ def create_app():
                         and mq._current_ctx_tier
                         and ctx_tier > mq._current_ctx_tier):
                     ctx_tier = agent_ctx_tier(ctx_tier, cfg.get("num_ctx"))
+                # The context the client asked for (the phone's ENGINE
+                # setting) is a floor under whatever was picked above.
+                if backend == "llama_cpp":
+                    from core.engine_llama_cpp import launch_ctx_for_choice
+                    ctx_tier = launch_ctx_for_choice(
+                        getattr(req, "engine_ctx", None), ctx_tier, cfg.get("num_ctx"))
                 await mq.switch_if_needed(model, backend, ctx_tier=ctx_tier)
                 if backend != "ollama":
                     loop = asyncio.get_event_loop()
@@ -2269,6 +2281,9 @@ def create_app():
                 req_estimate.total_context_needed,
                 max_cap=model_config.get("num_ctx"),
             )
+            from core.engine_llama_cpp import launch_ctx_for_choice
+            ctx_tier = launch_ctx_for_choice(
+                body.engine_ctx, ctx_tier, model_config.get("num_ctx"))
             _log.info(
                 "Picked ctx tier %d for %s (need=%d, cap=%s)",
                 ctx_tier, model, req_estimate.total_context_needed,
